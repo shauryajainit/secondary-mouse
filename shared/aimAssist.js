@@ -1,40 +1,22 @@
 /**
- * aimAssist.js — Three-layer magnetic aim assist for shaky hand-tracked cursors.
+ * shared/aimAssist.js — Three-layer magnetic aim assist for shaky hand-tracked cursors.
  *
- * Called from cursor.js right after One Euro smoothing:
- *   1. Target Detection: periodically (~200 ms) + on DOM mutations scans visible,
- *      enabled interactive elements on screen and caches their bounding boxes.
- *   2. Slowdown ("Friction"): dampens cursor delta inside / near a target so it
- *      feels sticky and easy to stop on.
- *   3. Magnetic Snap + Hysteresis: gently pulls a slow-moving cursor toward the
- *      nearest (and direction-aligned) target center, holding lock up to 1.5x
- *      radius before releasing to avoid neighbour jitter. Fast deliberate motion
- *      always overrides the pull, and the raw hand position stays source of truth.
- *
- * Self-contained with its own scoped highlight CSS so it drops directly into a
- * Chrome extension content script alongside cursor.js.
+ * Reused identically in the standalone demo and the Chrome extension content script.
+ * Ignores hidden/disabled elements, the Air Mouse Shadow DOM host, and never reads
+ * any input/password field values.
  */
 
 export const DEFAULT_AIM_ASSIST_CONFIG = Object.freeze({
-  // Master switch
   aimAssistEnabled: true,
-  // Individually toggleable layers
   aimAssistSlowdownEnabled: true,
   aimAssistSnapEnabled: true,
   aimAssistVisualEnabled: true,
-  // Snap capture radius in CSS pixels
   aimAssistRadius: 60,
-  // Magnetic pull strength (0 = off, 1 = strong snap toward center)
   aimAssistSnapStrength: 0.55,
-  // Movement delta multiplier inside target friction zone (0.3–0.5 = sticky)
   aimAssistSlowdownFactor: 0.4,
-  // Margin (px) around target box where friction begins
   aimAssistSlowdownMargin: 12,
-  // Hysteresis multiplier: once locked, raw cursor must move > radius * hysteresis to release
   aimAssistHysteresis: 1.5,
-  // Raw cursor speed (px/sec) above which snap/friction yield to deliberate movement
   aimAssistFastSpeedThreshold: 650,
-  // Target scan refresh interval (ms)
   aimAssistScanIntervalMs: 200,
 });
 
@@ -52,7 +34,7 @@ const INTERACTIVE_SELECTOR = [
 ].join(',');
 
 function ensureAssistStyles() {
-  if (typeof document === 'undefined') return;
+  if (typeof document === 'undefined' || !document.head) return;
   if (document.getElementById(ASSIST_STYLE_ID)) return;
   const style = document.createElement('style');
   style.id = ASSIST_STYLE_ID;
@@ -75,10 +57,6 @@ function lerp(a, b, t) {
   return a + (b - a) * t;
 }
 
-/**
- * Shortest Euclidean distance from point (px, py) to an axis-aligned DOMRect.
- * Returns 0 if the point lies inside the rectangle.
- */
 function distToRect(px, py, rect) {
   const dx = px < rect.left ? rect.left - px : px > rect.right ? px - rect.right : 0;
   const dy = py < rect.top ? rect.top - py : py > rect.bottom ? py - rect.bottom : 0;
@@ -86,18 +64,12 @@ function distToRect(px, py, rect) {
 }
 
 export class AimAssist {
-  /**
-   * @param {object} config Shared live-tunable config object
-   */
   constructor(config = {}) {
     this.config = config;
-
-    /** @type {Array<{ el: Element, rect: DOMRect, cx: number, cy: number }>} */
     this.targets = [];
     this.lastScanTime = -Infinity;
     this.dirty = true;
 
-    // Assisted cursor state derived from raw hand coordinates
     this.assistedX = null;
     this.assistedY = null;
     this.lockedEl = null;
@@ -107,7 +79,7 @@ export class AimAssist {
     this._mutationObserver = null;
     this._scanTimer = null;
     this._onViewportChange = () => {
-      this.dirty = true;
+      if (!this.suspended) this.dirty = true;
     };
 
     ensureAssistStyles();
@@ -129,7 +101,7 @@ export class AimAssist {
 
     if (typeof MutationObserver !== 'undefined' && document.body) {
       this._mutationObserver = new MutationObserver((mutations) => {
-        // Ignore our own highlight attribute mutations so we don't rescan in a loop
+        if (this.suspended) return;
         for (const m of mutations) {
           if (
             m.type === 'attributes' &&
@@ -141,7 +113,8 @@ export class AimAssist {
           }
           if (
             m.target instanceof Element &&
-            m.target.classList?.contains('air-mouse-cursor')
+            (m.target.classList?.contains('air-mouse-cursor') ||
+              m.target.id === 'air-mouse-extension-root')
           ) {
             continue;
           }
@@ -175,11 +148,6 @@ export class AimAssist {
     }
   }
 
-  /**
-   * Hard-suspend aim assist (e.g. during Annotation Mode) without mutating the
-   * user's config.aimAssistEnabled preference. Guarantees zero snap, zero friction,
-   * zero highlight, and skips DOM target scans until resumed.
-   */
   setSuspended(suspended) {
     const next = Boolean(suspended);
     if (next === this.suspended) return;
@@ -191,9 +159,6 @@ export class AimAssist {
     }
   }
 
-  /**
-   * Scan the DOM for visible, enabled, on-screen interactive targets.
-   */
   refreshTargets(now = performance.now()) {
     if (this.suspended) {
       this.targets = [];
@@ -214,16 +179,15 @@ export class AimAssist {
 
     const considerElement = (el, requirePointerCheck = false) => {
       if (!el || seen.has(el)) return;
-      if (el.closest?.('.air-mouse-cursor')) return;
+      if (el.id === 'air-mouse-extension-root') return;
+      if (el.closest?.('.air-mouse-cursor, #air-mouse-extension-root')) return;
       if (el.disabled === true) return;
       if (el.getAttribute?.('aria-disabled') === 'true') return;
       if (el.getAttribute?.('aria-hidden') === 'true') return;
 
       const rect = el.getBoundingClientRect();
       if (rect.width < 4 || rect.height < 4) return;
-      // Skip off-screen elements
       if (rect.right <= 0 || rect.left >= vw || rect.bottom <= 0 || rect.top >= vh) return;
-      // Skip oversized layout wrappers that shouldn't act as point targets
       if (rect.width > vw * 0.65 && rect.height > vh * 0.45) return;
 
       const style = window.getComputedStyle(el);
@@ -247,11 +211,11 @@ export class AimAssist {
       });
     };
 
-    // 1. Standard interactive elements
     document.querySelectorAll(INTERACTIVE_SELECTOR).forEach((el) => considerElement(el, false));
 
-    // 2. Custom elements styled with cursor: pointer (skip text/wrapper children of already-matched targets)
-    const allEls = document.body ? document.body.querySelectorAll('div, span, li, article, section, a') : [];
+    const allEls = document.body
+      ? document.body.querySelectorAll('div, span, li, article, section, a')
+      : [];
     for (const el of allEls) {
       if (seen.has(el)) continue;
       if (el.parentElement && seen.has(el.parentElement)) continue;
@@ -263,9 +227,6 @@ export class AimAssist {
     return this.targets;
   }
 
-  /**
-   * Reset assisted state (e.g., when hand disappears, dragging starts, or scrolling starts).
-   */
   reset(rawX = null, rawY = null) {
     this.assistedX = rawX;
     this.assistedY = rawY;
@@ -282,6 +243,7 @@ export class AimAssist {
 
   _setVisualHighlight(el) {
     const enabled =
+      !this.suspended &&
       (this.config.aimAssistEnabled ?? DEFAULT_AIM_ASSIST_CONFIG.aimAssistEnabled) &&
       (this.config.aimAssistVisualEnabled ?? DEFAULT_AIM_ASSIST_CONFIG.aimAssistVisualEnabled);
 
@@ -295,31 +257,6 @@ export class AimAssist {
     }
   }
 
-  /**
-   * Compute assisted cursor coordinates from the raw smoothed hand position.
-   *
-   * Raw coordinates are always kept as the source of truth; the assisted cursor
-   * smoothly converges back to raw whenever leaving a target or moving fast.
-   *
-   * @param {{
-   *   rawX: number,
-   *   rawY: number,
-   *   prevRawX: number,
-   *   prevRawY: number,
-   *   dtSec: number,
-   *   timestampMs: number,
-   * }} input
-   * @returns {{
-   *   x: number,
-   *   y: number,
-   *   lockedTarget: Element | null,
-   *   highlightedTarget: Element | null,
-   *   isSlowed: boolean,
-   *   isSnapped: boolean,
-   *   active: boolean,
-   *   rawSpeed: number,
-   * }}
-   */
   apply({ rawX, rawY, prevRawX, prevRawY, dtSec, timestampMs }) {
     const masterEnabled =
       this.config.aimAssistEnabled ?? DEFAULT_AIM_ASSIST_CONFIG.aimAssistEnabled;
@@ -388,7 +325,6 @@ export class AimAssist {
     );
 
     const isFast = rawSpeed >= fastThreshold;
-    // Fade pull smoothly to 0 between 55% and 100% of fastThreshold
     const speedAllowance = clamp(
       1 - (rawSpeed - fastThreshold * 0.55) / (fastThreshold * 0.45),
       0,
@@ -398,7 +334,6 @@ export class AimAssist {
     const movingDirX = rawDist > 0.5 ? rawDx / rawDist : 0;
     const movingDirY = rawDist > 0.5 ? rawDy / rawDist : 0;
 
-    // --- Layer 1: Check friction / slowdown zone ---
     let frictionTarget = null;
     let bestFrictionDist = Infinity;
     for (const t of this.targets) {
@@ -409,18 +344,15 @@ export class AimAssist {
       }
     }
 
-    // --- Layer 2: Magnetic Snap Target Selection with Hysteresis ---
     let lockedRecord = null;
     if (snapEnabled && !isFast && snapStrength > 0) {
       const releaseRadius = radius * hysteresis;
 
-      // Check if existing lock is still valid within hysteresis radius
       if (this.lockedEl) {
         const existing = this.targets.find((t) => t.el === this.lockedEl) || null;
         if (existing) {
           const edgeDist = distToRect(rawX, rawY, existing.rect);
           if (edgeDist <= releaseRadius) {
-            // Allow switching immediately if raw cursor physically entered a different target
             const directHitOther = this.targets.find(
               (t) => t.el !== existing.el && distToRect(rawX, rawY, t.rect) === 0
             );
@@ -429,7 +361,6 @@ export class AimAssist {
         }
       }
 
-      // If not locked yet, pick best candidate within capture radius
       if (!lockedRecord) {
         let bestScore = Infinity;
         for (const t of this.targets) {
@@ -439,12 +370,10 @@ export class AimAssist {
           const centerDist = Math.hypot(t.cx - rawX, t.cy - rawY);
           let score = edgeDist * 0.75 + centerDist * 0.25;
 
-          // Prefer targets the cursor is actively moving toward
           if (rawDist > 0.5 && centerDist > 1) {
             const toX = (t.cx - rawX) / centerDist;
             const toY = (t.cy - rawY) / centerDist;
-            const alignment = movingDirX * toX + movingDirY * toY; // [-1..1]
-            // Up to 30% score reduction when moving directly toward target
+            const alignment = movingDirX * toX + movingDirY * toY;
             score *= 1 - 0.3 * Math.max(0, alignment);
           }
 
@@ -458,7 +387,6 @@ export class AimAssist {
 
     this.lockedEl = lockedRecord ? lockedRecord.el : null;
 
-    // --- Derive assisted coordinates from raw truth ---
     const isSlowed = Boolean(slowdownEnabled && frictionTarget && !isFast);
     const isSnapped = Boolean(snapEnabled && lockedRecord && !isFast && snapStrength > 0);
 
@@ -466,16 +394,12 @@ export class AimAssist {
     let nextY;
 
     if (isFast) {
-      // Fast deliberate movement immediately overrides pull & catches up to raw
       nextX = rawX;
       nextY = rawY;
     } else {
-      // Start from friction-adjusted position (anchored softly to raw so it never gets stuck)
       if (isSlowed) {
-        // Slow the movement delta while inside/near the target
         const slowedX = this.assistedX + rawDx * slowdownFactor;
         const slowedY = this.assistedY + rawDy * slowdownFactor;
-        // Keep maximum drift from raw bounded within target size + margin so hand stays truth
         const maxDrift = Math.max(24, Math.min(radius, 48));
         const driftX = slowedX - rawX;
         const driftY = slowedY - rawY;
@@ -489,17 +413,14 @@ export class AimAssist {
           nextY = slowedY;
         }
       } else {
-        // Outside friction zone: smoothly converge back to exact raw hand coordinates
         nextX = lerp(this.assistedX, rawX, 0.42);
         nextY = lerp(this.assistedY, rawY, 0.42);
       }
 
-      // Apply magnetic pull toward locked target center (scaled by distance & speed)
       if (isSnapped && lockedRecord) {
         const edgeDist = distToRect(rawX, rawY, lockedRecord.rect);
         const maxRange = Math.max(1, radius * hysteresis);
         const proximity = clamp(1 - edgeDist / maxRange, 0, 1);
-        // Gentle ease curve: light pull at outer edge, confident centering near target
         const pull = snapStrength * (0.25 + 0.75 * proximity * proximity) * speedAllowance;
         const desiredX = lerp(nextX, lockedRecord.cx, pull);
         const desiredY = lerp(nextY, lockedRecord.cy, pull);

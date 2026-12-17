@@ -353,6 +353,10 @@ code {
   background: rgba(34, 211, 238, 0.2);
   color: #67e8f9;
 }
+.badge--right-click {
+  background: rgba(232, 121, 249, 0.22);
+  color: #f5d0fe;
+}
 .badge--hold {
   background: rgba(245, 158, 11, 0.2);
   color: #fcd34d;
@@ -941,6 +945,12 @@ code {
   color: #67e8f9;
 }
 
+.gesture-big[data-gesture='RIGHT_CLICK'] {
+  background: rgba(232, 121, 249, 0.22);
+  border-color: rgba(232, 121, 249, 0.75);
+  color: #f5d0fe;
+}
+
 .gesture-big[data-gesture='HOLD'] {
   background: rgba(245, 158, 11, 0.22);
   border-color: rgba(245, 158, 11, 0.75);
@@ -1103,6 +1113,10 @@ code {
 .event-log__tag[data-type='click'] {
   background: rgba(34, 211, 238, 0.22);
   color: #67e8f9;
+}
+.event-log__tag[data-type='right click'] {
+  background: rgba(232, 121, 249, 0.22);
+  color: #f5d0fe;
 }
 .event-log__tag[data-type='hold start'],
 .event-log__tag[data-type='hold end'] {
@@ -1707,6 +1721,97 @@ code {
   border-color: #ffffff;
   box-shadow: 0 0 0 2px #0f172a, 0 0 0 4px var(--accent);
   transform: scale(1.1);
+}
+
+/* Right-Click Zone */
+.right-click-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+  gap: 14px;
+}
+
+.right-click-pad {
+  position: relative;
+  min-height: 150px;
+  padding: 16px;
+  border-radius: var(--radius-sm);
+  background: rgba(15, 23, 42, 0.75);
+  border: 1.5px dashed rgba(148, 163, 184, 0.35);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  font-size: 0.82rem;
+  color: var(--text-muted);
+  transition: border-color 140ms ease, background-color 140ms ease;
+}
+
+.right-click-pad strong {
+  color: var(--text);
+  font-size: 0.9rem;
+}
+
+.right-click-pad p {
+  margin: 0;
+}
+
+.right-click-pad--app {
+  border-color: rgba(232, 121, 249, 0.45);
+  background: rgba(88, 28, 135, 0.16);
+}
+
+.right-click-pad:hover,
+.right-click-pad[data-air-hover='true'] {
+  border-color: #e879f9;
+}
+
+.sample-copy-text {
+  padding: 6px 9px;
+  border-radius: 6px;
+  background: rgba(30, 41, 59, 0.8);
+  color: #e2e8f0;
+  user-select: text;
+}
+
+.sample-link {
+  color: #7dd3fc;
+  font-weight: 600;
+  text-decoration: underline;
+  align-self: flex-start;
+}
+
+.demo-page-ctx-menu {
+  position: absolute;
+  z-index: 25;
+  min-width: 150px;
+  padding: 5px;
+  border-radius: 10px;
+  background: #1e1b4b;
+  border: 1px solid rgba(232, 121, 249, 0.65);
+  box-shadow: 0 12px 28px rgba(2, 6, 23, 0.65);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.demo-page-ctx-menu[hidden] {
+  display: none;
+}
+
+.demo-page-ctx-menu button {
+  border: 0;
+  background: transparent;
+  color: #f5d0fe;
+  text-align: left;
+  padding: 7px 10px;
+  border-radius: 6px;
+  font: 600 0.8rem/1.2 inherit;
+  cursor: pointer;
+}
+
+.demo-page-ctx-menu button:hover,
+.demo-page-ctx-menu button[data-air-hover='true'] {
+  background: rgba(232, 121, 249, 0.25);
+  color: #ffffff;
 }
 
 @media (max-width: 960px) {

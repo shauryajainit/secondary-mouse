@@ -1,0 +1,61 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Air Mouse — Camera Permission Setup</title>
+    <link rel="stylesheet" href="./setup.css" />
+  </head>
+  <body>
+    <main class="shell">
+      <div class="card">
+        <div class="brand">
+          <div class="brand__icon" aria-hidden="true"></div>
+          <div>
+            <h1>Air Mouse Camera Setup</h1>
+            <p class="subtitle">Grant webcam access once so background tracking works across tabs.</p>
+          </div>
+        </div>
+
+        <section class="privacy-box">
+          <strong>100% Local &amp; Private</strong>
+          <p>
+            Camera frames are processed exclusively on your device using bundled WebAssembly.
+            Video never leaves your computer and is never recorded or stored. Turning Air Mouse
+            OFF stops the webcam immediately.
+          </p>
+        </section>
+
+        <div class="preview-wrap" id="preview-wrap" hidden>
+          <video id="setup-video" autoplay playsinline muted></video>
+          <span class="preview-badge">Camera verified</span>
+        </div>
+
+        <div id="status-box" class="status-box" data-kind="info">
+          Click <strong>Grant Camera Access</strong> below and choose <strong>Allow</strong> in Chrome's prompt.
+        </div>
+
+        <div class="actions">
+          <button id="grant-btn" class="btn btn--primary" type="button">Grant Camera Access</button>
+          <button id="start-btn" class="btn btn--success" type="button" hidden>Enable Air Mouse Now</button>
+        </div>
+
+        <section class="tips">
+          <h2>Quick Gesture Cheat Sheet</h2>
+          <ul>
+            <li><strong>1 finger (Index)</strong> &rarr; Point</li>
+            <li><strong>2 fingers (Index + Middle)</strong> &rarr; Left Click</li>
+            <li><strong>Index + Pinky</strong> &rarr; Right Click (opens custom menu if page has none)</li>
+            <li><strong>3 fingers (Index + Middle + Ring)</strong> &rarr; Hold / Drag (or Draw when annotating)</li>
+            <li><strong>Thumb Up / Down</strong> &rarr; Continuous Smooth Scroll</li>
+            <li><strong>OK Sign (👌) hold 0.8s</strong> &rarr; Enter Annotation Mode (Tool hand: OK = Circle, Fist = Undo, Palm = Exit)</li>
+            <li><strong>Alt + Shift + A</strong> &rarr; Global toggle ON / OFF</li>
+          </ul>
+        </section>
+      </div>
+    </main>
+
+    <script type="module" src="./setup.js"></script>
+  </body>
+</html>
+

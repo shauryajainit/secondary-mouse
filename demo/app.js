@@ -6,29 +6,16 @@
  * telemetry, event log, and real-time tuning sliders.
  */
 
-import { HandTracker } from './handTracker.js';
+import { HandTracker } from '../shared/handTracker.js';
 import {
-  DEFAULT_GESTURE_CONFIG,
   GESTURES,
   GestureStabilizer,
   LANDMARK,
   classifyGesture,
-} from './gestures.js';
-import { DEFAULT_CURSOR_CONFIG, VirtualCursor } from './cursor.js';
-import { DEFAULT_AIM_ASSIST_CONFIG } from './aimAssist.js';
-import { AnnotationOverlay, DEFAULT_ANNOTATION_CONFIG, TOOLS } from './annotate.js';
-
-/**
- * Single unified configuration object shared across all modules.
- * Adjusting any slider or toggle mutates this object live so changes take effect immediately.
- */
-const DEFAULT_CONFIG = Object.freeze({
-  ...DEFAULT_GESTURE_CONFIG,
-  ...DEFAULT_CURSOR_CONFIG,
-  ...DEFAULT_AIM_ASSIST_CONFIG,
-  ...DEFAULT_ANNOTATION_CONFIG,
-  showDebugOverlay: true,
-});
+} from '../shared/gestures.js';
+import { VirtualCursor } from '../shared/cursor.js';
+import { AnnotationOverlay, TOOLS } from '../shared/annotate.js';
+import { DEFAULT_CONFIG } from '../shared/config.js';
 
 const config = { ...DEFAULT_CONFIG };
 
@@ -804,6 +791,40 @@ if (windowScrollReadout) {
   };
   window.addEventListener('scroll', updateWindowPct, { passive: true });
   updateWindowPct();
+}
+
+// 9. Right-Click Zone (tests page-handled contextmenu vs Air Mouse fallback menu)
+const customCtxZone = document.getElementById('custom-ctx-zone');
+const demoPageCtxMenu = document.getElementById('demo-page-ctx-menu');
+const rightClickReadout = document.getElementById('right-click-readout');
+
+if (customCtxZone && demoPageCtxMenu) {
+  customCtxZone.addEventListener('contextmenu', (e) => {
+    e.preventDefault();
+    const rect = customCtxZone.getBoundingClientRect();
+    const x = Math.max(8, Math.min(rect.width - 160, e.clientX - rect.left));
+    const y = Math.max(8, Math.min(rect.height - 110, e.clientY - rect.top));
+    demoPageCtxMenu.style.left = `${x}px`;
+    demoPageCtxMenu.style.top = `${y}px`;
+    demoPageCtxMenu.hidden = false;
+    if (rightClickReadout) rightClickReadout.textContent = 'App menu opened!';
+  });
+
+  demoPageCtxMenu.querySelectorAll('[data-demo-ctx]').forEach((btn) => {
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const action = btn.dataset.demoCtx;
+      demoPageCtxMenu.hidden = true;
+      if (rightClickReadout) rightClickReadout.textContent = `App menu: ${action}`;
+      appendLog('right click', `App menu selected: ${action}`);
+    });
+  });
+
+  document.addEventListener('click', (e) => {
+    if (!demoPageCtxMenu.hidden && !demoPageCtxMenu.contains(e.target)) {
+      demoPageCtxMenu.hidden = true;
+    }
+  });
 }
 
 // Expose a tiny debug handle for testing/inspection without polluting production logic

@@ -1,37 +1,38 @@
 /**
- * cursor.js — Virtual cursor controller, One Euro Filter smoothing, Aim Assist
- * integration, active-region mapping, click/hold freeze semantics, continuous
- * thumb-gesture scrolling, and synthetic DOM event dispatching.
+ * shared/cursor.js — Virtual cursor controller, One Euro Filter smoothing, Aim Assist
+ * integration, active-region mapping, click / right-click / hold freeze semantics,
+ * Shadow DOM custom context menu, untrusted-action toast, continuous scrolling,
+ * and annotation cursor visuals.
  *
- * Self-contained module designed to drop straight into a Chrome extension content
- * script: it injects its own cursor overlay element & scoped CSS, receives pointer
- * coordinates + gesture states, and dispatches standard DOM pointer/mouse events
- * on whichever page it runs on.
+ * Mounts inside a ShadowRoot (Chrome extension content script) OR document.body
+ * (standalone demo page). All DOM input synthesis is delegated through
+ * `inputDispatcher` so a future chrome.debugger dispatcher can be swapped in cleanly.
  */
 
 import { GESTURES, isScrollGesture } from './gestures.js';
 import { AimAssist, DEFAULT_AIM_ASSIST_CONFIG } from './aimAssist.js';
+import {
+  SyntheticInputDispatcher,
+  describeTargetSafe,
+  isPasswordField,
+  resolveElementAtPoint,
+} from './inputDispatcher.js';
 
 export const DEFAULT_CURSOR_CONFIG = Object.freeze({
-  // Margin cropped from each edge of the camera frame (0.15 => central 70% active region)
   activeRegionMargin: 0.15,
-  // One Euro Filter parameters (operating on normalized [0..1] viewport coordinates)
-  smoothMinCutoff: 1.2, // Lower = steadier when still
-  smoothBeta: 8.0, // Higher = less lag during fast movements
-  smoothDCutoff: 1.0, // Derivative low-pass cutoff
-  // Minimum milliseconds between consecutive CLICK triggers
+  smoothMinCutoff: 1.2,
+  smoothBeta: 8.0,
+  smoothDCutoff: 1.0,
   clickCooldownMs: 400,
-  // Milliseconds without a detected hand before dimming/hiding the virtual cursor
+  rightClickCooldownMs: 500,
   noHandHideDelayMs: 350,
-  // Continuous THUMB_UP / THUMB_DOWN scroll parameters
-  scrollBaseSpeed: 180, // px/sec when scroll begins
-  scrollMaxSpeed: 1100, // px/sec at full ramp
-  scrollRampDurationMs: 1500, // ms to smoothly ramp from base speed to max speed
+  scrollBaseSpeed: 180,
+  scrollMaxSpeed: 1100,
+  scrollRampDurationMs: 1500,
 });
 
 /**
  * 1€ (One Euro) Filter — speed-adaptive low-pass filter (Casiez et al., CHI 2012).
- * Smooth and jitter-free when the hand is still; responsive with low latency when fast.
  */
 export class OneEuroFilter {
   constructor() {
@@ -78,17 +79,37 @@ export class OneEuroFilter {
   }
 }
 
+/**
+ * Pure helper to map a raw camera landmark (0..1) into mirrored, active-region-stretched
+ * normalized viewport coordinates (0..1). Reused by both VirtualCursor and offscreen tracker.
+ */
+export function mapCameraPointToNorm(rawX, rawY, activeRegionMargin = 0.15) {
+  if (!Number.isFinite(rawX) || !Number.isFinite(rawY)) {
+    return { x: 0.5, y: 0.5 };
+  }
+  const margin = clamp(Number.isFinite(activeRegionMargin) ? activeRegionMargin : 0.15, 0, 0.42);
+  const mirroredX = 1 - clamp(rawX, 0, 1);
+  const clampedY = clamp(rawY, 0, 1);
+  const span = Math.max(0.1, 1 - 2 * margin);
+  return {
+    x: clamp((mirroredX - margin) / span, 0, 1),
+    y: clamp((clampedY - margin) / span, 0, 1),
+  };
+}
+
 function clamp(v, min, max) {
+  if (!Number.isFinite(v)) return min;
   return Math.min(max, Math.max(min, v));
+}
+
+function safeNorm(v, fallback = 0.5) {
+  return Number.isFinite(v) ? clamp(v, 0, 1) : fallback;
 }
 
 const CURSOR_STYLE_ID = 'air-mouse-cursor-styles';
 
-function ensureCursorStyles() {
-  if (document.getElementById(CURSOR_STYLE_ID)) return;
-  const style = document.createElement('style');
-  style.id = CURSOR_STYLE_ID;
-  style.textContent = `
+function buildCursorCss() {
+  return `
     .air-mouse-cursor {
       position: fixed;
       top: 0;
@@ -103,13 +124,10 @@ function ensureCursorStyles() {
       opacity: 0;
       transition: opacity 180ms ease;
       will-change: transform, opacity;
+      font-family: Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
     }
-    .air-mouse-cursor[data-visible="true"] {
-      opacity: 1;
-    }
-    .air-mouse-cursor[data-dimmed="true"] {
-      opacity: 0.25;
-    }
+    .air-mouse-cursor[data-visible="true"] { opacity: 1; }
+    .air-mouse-cursor[data-dimmed="true"] { opacity: 0.25; }
     .air-mouse-cursor__dot {
       position: absolute;
       inset: 5px;
@@ -196,24 +214,19 @@ function ensureCursorStyles() {
     .air-mouse-cursor__ripple.is-rippling {
       animation: air-mouse-ripple 420ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
     }
+    .air-mouse-cursor__ripple.is-right-rippling {
+      border-color: #e879f9;
+      animation: air-mouse-ripple 420ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+    }
     @keyframes air-mouse-ripple {
-      0% {
-        transform: scale(0.55);
-        opacity: 0.95;
-      }
-      100% {
-        transform: scale(2.4);
-        opacity: 0;
-      }
+      0% { transform: scale(0.55); opacity: 0.95; }
+      100% { transform: scale(2.4); opacity: 0; }
     }
 
-    /* State: POINT — crisp dot */
     .air-mouse-cursor[data-state="POINT"] .air-mouse-cursor__dot {
       background: #38bdf8;
       transform: scale(1);
     }
-
-    /* State: CLICK — bright cyan flash + ripple */
     .air-mouse-cursor[data-state="CLICK"] .air-mouse-cursor__dot {
       background: #22d3ee;
       transform: scale(0.78);
@@ -223,8 +236,15 @@ function ensureCursorStyles() {
       border-color: #22d3ee;
       transform: scale(1.15);
     }
-
-    /* State: HOLD — filled / pressed amber-orange grab state */
+    .air-mouse-cursor[data-state="RIGHT_CLICK"] .air-mouse-cursor__dot {
+      background: #e879f9;
+      transform: scale(0.8);
+      box-shadow: 0 0 0 3px rgba(232, 121, 249, 0.45), 0 0 18px rgba(232, 121, 249, 0.95);
+    }
+    .air-mouse-cursor[data-state="RIGHT_CLICK"] .air-mouse-cursor__ring {
+      border-color: #e879f9;
+      transform: scale(1.18);
+    }
     .air-mouse-cursor[data-state="HOLD"] .air-mouse-cursor__dot {
       background: #f59e0b;
       transform: scale(1.25);
@@ -235,8 +255,6 @@ function ensureCursorStyles() {
       background: rgba(245, 158, 11, 0.28);
       transform: scale(1.28);
     }
-
-    /* State: THUMB_UP / THUMB_DOWN — frozen scroll state */
     .air-mouse-cursor[data-state="THUMB_UP"] .air-mouse-cursor__dot {
       background: #34d399;
       transform: scale(0.92);
@@ -255,8 +273,6 @@ function ensureCursorStyles() {
       border-color: rgba(167, 139, 250, 0.75);
       transform: scale(1.08);
     }
-
-    /* State: IDLE / OPEN_PALM / FIST / OK_SIGN — muted parked indicator */
     .air-mouse-cursor[data-state="IDLE"] .air-mouse-cursor__dot,
     .air-mouse-cursor[data-state="OPEN_PALM"] .air-mouse-cursor__dot,
     .air-mouse-cursor[data-state="FIST"] .air-mouse-cursor__dot,
@@ -291,7 +307,6 @@ function ensureCursorStyles() {
       transform: scale(1.15);
       background: rgba(255, 255, 255, 0.12);
     }
-
     .air-mouse-cursor[data-annotate="true"][data-tool="circle"] .air-mouse-cursor__dot {
       inset: 9px;
       border-width: 0;
@@ -308,7 +323,6 @@ function ensureCursorStyles() {
       box-shadow: 0 0 10px rgba(15, 23, 42, 0.45);
     }
 
-    /* Live Circle Radius Label */
     .air-mouse-cursor__radius-label {
       position: absolute;
       left: 20px;
@@ -326,11 +340,8 @@ function ensureCursorStyles() {
       pointer-events: none;
       transition: opacity 90ms ease;
     }
-    .air-mouse-cursor__radius-label[data-visible="true"] {
-      opacity: 1;
-    }
+    .air-mouse-cursor__radius-label[data-visible="true"] { opacity: 1; }
 
-    /* Circular Charge Progress Ring */
     .air-mouse-cursor__charge {
       position: absolute;
       left: -12px;
@@ -341,9 +352,7 @@ function ensureCursorStyles() {
       pointer-events: none;
       transition: opacity 100ms ease;
     }
-    .air-mouse-cursor__charge[data-active="true"] {
-      opacity: 1;
-    }
+    .air-mouse-cursor__charge[data-active="true"] { opacity: 1; }
     .air-mouse-cursor__charge svg {
       width: 48px;
       height: 48px;
@@ -375,33 +384,107 @@ function ensureCursorStyles() {
       letter-spacing: 0.03em;
       white-space: nowrap;
     }
+
+    /* Custom Right-Click Context Menu (Shadow DOM isolated) */
+    .air-mouse-ctx-menu {
+      position: fixed;
+      z-index: 2147483646;
+      min-width: 196px;
+      padding: 6px;
+      border-radius: 12px;
+      background: rgba(15, 23, 42, 0.96);
+      border: 1px solid rgba(148, 163, 184, 0.35);
+      box-shadow: 0 18px 42px rgba(2, 6, 23, 0.65);
+      backdrop-filter: blur(12px);
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+      pointer-events: auto;
+      font-family: Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+      color: #f1f5f9;
+    }
+    .air-mouse-ctx-menu[hidden] { display: none; }
+    .air-mouse-ctx-item {
+      appearance: none;
+      border: 0;
+      background: transparent;
+      color: #f1f5f9;
+      text-align: left;
+      padding: 9px 12px;
+      border-radius: 8px;
+      font: 600 13px/1.2 Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      transition: background-color 110ms ease, color 110ms ease;
+    }
+    .air-mouse-ctx-item:hover,
+    .air-mouse-ctx-item[data-air-hover="true"] {
+      background: rgba(56, 189, 248, 0.22);
+      color: #ffffff;
+    }
+    .air-mouse-ctx-item[data-air-active="true"] {
+      background: rgba(56, 189, 248, 0.42);
+    }
+    .air-mouse-ctx-item--cancel {
+      color: #94a3b8;
+      border-top: 1px solid rgba(148, 163, 184, 0.16);
+      margin-top: 3px;
+      padding-top: 10px;
+      border-radius: 6px;
+    }
+
+    /* Non-intrusive Toast Notification (untrusted-event feedback & action confirmations) */
+    .air-mouse-toast {
+      position: fixed;
+      left: 50%;
+      bottom: 28px;
+      transform: translateX(-50%) translateY(10px);
+      z-index: 2147483647;
+      padding: 10px 16px;
+      border-radius: 999px;
+      background: rgba(15, 23, 42, 0.94);
+      border: 1px solid rgba(56, 189, 248, 0.55);
+      color: #f8fafc;
+      font: 600 13px/1.2 Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+      box-shadow: 0 12px 30px rgba(2, 6, 23, 0.55);
+      pointer-events: none;
+      opacity: 0;
+      transition: opacity 180ms ease, transform 180ms ease;
+    }
+    .air-mouse-toast[data-visible="true"] {
+      opacity: 1;
+      transform: translateX(-50%) translateY(0);
+    }
+    .air-mouse-toast[data-kind="warn"] {
+      border-color: rgba(245, 158, 11, 0.7);
+      color: #fde68a;
+    }
   `;
-  document.head.appendChild(style);
 }
 
-/**
- * Walk ancestors of an element (from element up to document.documentElement).
- */
-function getAncestorChain(el) {
-  const chain = [];
-  let cur = el;
-  while (cur && cur.nodeType === Node.ELEMENT_NODE) {
-    chain.push(cur);
-    cur = cur.parentElement;
-  }
-  return chain;
+function ensureCursorStyles(root) {
+  if (typeof document === 'undefined') return;
+  const host = root || document.head;
+  if (!host) return;
+  const existing =
+    typeof host.querySelector === 'function'
+      ? host.querySelector(`#${CURSOR_STYLE_ID}`)
+      : document.getElementById(CURSOR_STYLE_ID);
+  if (existing) return;
+
+  const style = document.createElement('style');
+  style.id = CURSOR_STYLE_ID;
+  style.textContent = buildCursorCss();
+  host.appendChild(style);
 }
 
-/**
- * Find the nearest scrollable ancestor starting from `startEl` that can scroll
- * in `direction` ('up' | 'down'). Falls back to `window` when none is found.
- */
 function findScrollableContainer(startEl, direction) {
   let el = startEl;
   while (el && el.nodeType === Node.ELEMENT_NODE) {
-    if (el === document.body || el === document.documentElement) {
-      break;
-    }
+    if (el === document.body || el === document.documentElement) break;
     const style = window.getComputedStyle(el);
     const overflowY = style.overflowY;
     const isScrollableStyle =
@@ -422,47 +505,54 @@ function findScrollableContainer(startEl, direction) {
 export class VirtualCursor {
   /**
    * @param {object} config Shared live-tunable config object
-   * @param {(event: { type: string, x: number, y: number, target?: string, detail?: string }) => void} [onEvent]
+   * @param {Function} [onEvent] Optional callback for telemetry/logging
+   * @param {{
+   *   root?: ShadowRoot | Element | null,
+   *   dispatcher?: SyntheticInputDispatcher,
+   *   onOpenLink?: (url: string) => void,
+   * }} [options]
    */
-  constructor(config = {}, onEvent = null) {
+  constructor(config = {}, onEvent = null, options = {}) {
     this.config = config;
     this.onEvent = onEvent;
+    this.root = options.root || null;
+    this.onOpenLink = options.onOpenLink || null;
+
+    this.dispatcher =
+      options.dispatcher ||
+      new SyntheticInputDispatcher({
+        onUntrustedBlocked: (msg) => this.showToast(msg, 'warn'),
+      });
 
     this.filterX = new OneEuroFilter();
     this.filterY = new OneEuroFilter();
     this.aimAssist = new AimAssist(config);
 
-    // Displayed (assisted) normalized [0..1] viewport coordinates
     this.normX = 0.5;
     this.normY = 0.5;
-    // Raw hand-driven (smoothed, unassisted) normalized coordinates — always source of truth
     this.rawNormX = 0.5;
     this.rawNormY = 0.5;
     this.prevRawPx = null;
     this.prevRawPy = null;
     this.prevRawTimeMs = null;
 
-    // Last stable POINT position (normalized, assisted) — used to freeze CLICK / HOLD / SCROLL
     this.lastPointNorm = { x: 0.5, y: 0.5 };
-    // Locked aim-assist target during last POINT frame (for accurate click/hold dispatch)
     this.lastLockedTarget = null;
     this.assistActive = false;
 
-    // Drag offset captured at HOLD entry so cursor resumes smoothly with zero jump
     this.holdOffset = { dx: 0, dy: 0 };
 
-    // Interaction state
     this.state = GESTURES.IDLE;
     this.isHolding = false;
     this.isAnnotatingHold = false;
     this.lastClickTime = -Infinity;
+    this.lastRightClickTime = -Infinity;
     this.lastMoveLogTime = -Infinity;
     this.lastHandSeenTime = 0;
     this.handPresent = false;
     this.hoveredElement = null;
     this.pressedElement = null;
 
-    // Annotation mode visual & behavior flags (driven by annotate.js)
     this.annotationActive = false;
     this.annotationTool = 'pen';
     this.annotationDrawing = false;
@@ -470,8 +560,7 @@ export class VirtualCursor {
     this.annotationColor = '#ef4444';
     this.chargeState = { active: false, progress: 0, label: '', color: '#22d3ee' };
 
-    // Continuous scroll state (rAF + delta-time)
-    this.scrollDirection = null; // 'up' | 'down' | null
+    this.scrollDirection = null;
     this.scrollRafId = null;
     this.scrollStartTime = 0;
     this.scrollLastTick = 0;
@@ -479,6 +568,11 @@ export class VirtualCursor {
     this.scrollTotalPx = 0;
     this.scrollLastLogTime = -Infinity;
     this.scrollTargetLabel = 'window';
+
+    this.ctxMenuOpen = false;
+    this.ctxMenuEl = null;
+    this.toastEl = null;
+    this._toastTimer = null;
 
     this.el = null;
     this.rippleEl = null;
@@ -488,10 +582,21 @@ export class VirtualCursor {
     this.chargeFgEl = null;
     this.chargeLabelEl = null;
     this._mount();
+
+    this._onKeyDown = (e) => {
+      if (e.key === 'Escape' && this.ctxMenuOpen) {
+        this.closeContextMenu();
+      }
+    };
+    if (typeof window !== 'undefined') {
+      window.addEventListener('keydown', this._onKeyDown, { passive: true });
+    }
   }
 
   _mount() {
-    ensureCursorStyles();
+    ensureCursorStyles(this.root);
+    const container = this.root || document.body;
+
     const el = document.createElement('div');
     el.className = 'air-mouse-cursor';
     el.setAttribute('aria-hidden', 'true');
@@ -519,7 +624,6 @@ export class VirtualCursor {
     radiusLabel.className = 'air-mouse-cursor__radius-label';
     radiusLabel.dataset.visible = 'false';
 
-    // Circular charge progress ring
     const charge = document.createElement('div');
     charge.className = 'air-mouse-cursor__charge';
     charge.dataset.active = 'false';
@@ -553,7 +657,23 @@ export class VirtualCursor {
     charge.append(svg, chargeLabel);
 
     el.append(charge, assistRing, ring, dot, ripple, scrollBadge, radiusLabel);
-    document.body.appendChild(el);
+
+    // Custom context menu (rendered inside Shadow DOM or body)
+    const ctxMenu = document.createElement('div');
+    ctxMenu.className = 'air-mouse-ctx-menu';
+    ctxMenu.setAttribute('role', 'menu');
+    ctxMenu.hidden = true;
+
+    // Toast notification
+    const toast = document.createElement('div');
+    toast.className = 'air-mouse-toast';
+    toast.setAttribute('role', 'status');
+    toast.dataset.visible = 'false';
+
+    container.appendChild(ctxMenu);
+    container.appendChild(toast);
+    container.appendChild(el);
+
     this.el = el;
     this.rippleEl = ripple;
     this.scrollBadgeEl = scrollBadge;
@@ -561,14 +681,22 @@ export class VirtualCursor {
     this.chargeEl = charge;
     this.chargeFgEl = fgCircle;
     this.chargeLabelEl = chargeLabel;
+    this.ctxMenuEl = ctxMenu;
+    this.toastEl = toast;
     this._chargeCircumference = circumference;
   }
 
-  /**
-   * Sync annotation mode state & charge ring visuals from annotate.js.
-   * When annotation mode is active, aim assist is disabled and page click/hold
-   * dispatches are suspended; aim assist automatically resumes on exit.
-   */
+  showToast(message, kind = 'info') {
+    if (!this.toastEl) return;
+    this.toastEl.textContent = message;
+    this.toastEl.dataset.kind = kind;
+    this.toastEl.dataset.visible = 'true';
+    if (this._toastTimer) clearTimeout(this._toastTimer);
+    this._toastTimer = setTimeout(() => {
+      if (this.toastEl) this.toastEl.dataset.visible = 'false';
+    }, 2800);
+  }
+
   setAnnotationState({
     active = false,
     tool = 'pen',
@@ -578,6 +706,7 @@ export class VirtualCursor {
     charge = null,
   } = {}) {
     if (active && !this.annotationActive) {
+      this.closeContextMenu();
       this._endHoldIfActive();
       this.assistActive = false;
       this.lastLockedTarget = null;
@@ -630,54 +759,46 @@ export class VirtualCursor {
   }
 
   destroy() {
+    this.closeContextMenu();
     this._stopScroll();
     this._endHoldIfActive();
     this._clearHover();
     this.aimAssist.destroy();
-    if (this.el) {
-      this.el.remove();
-      this.el = null;
+    if (this._toastTimer) clearTimeout(this._toastTimer);
+    if (typeof window !== 'undefined') {
+      window.removeEventListener('keydown', this._onKeyDown);
     }
+    this.el?.remove();
+    this.ctxMenuEl?.remove();
+    this.toastEl?.remove();
+    this.el = null;
   }
 
-  /**
-   * Map a raw camera-space landmark (0..1) into mirrored, active-region-stretched
-   * normalized viewport coordinates (0..1).
-   */
   mapCameraToViewportNorm(rawX, rawY) {
-    const margin = clamp(
-      this.config.activeRegionMargin ?? DEFAULT_CURSOR_CONFIG.activeRegionMargin,
-      0,
-      0.42
+    return mapCameraPointToNorm(
+      rawX,
+      rawY,
+      this.config.activeRegionMargin ?? DEFAULT_CURSOR_CONFIG.activeRegionMargin
     );
-    // Mirror X so moving the hand right moves the cursor right
-    const mirroredX = 1 - rawX;
-    const span = Math.max(0.1, 1 - 2 * margin);
-    const nx = clamp((mirroredX - margin) / span, 0, 1);
-    const ny = clamp((rawY - margin) / span, 0, 1);
-    return { x: nx, y: ny };
   }
 
   getScreenCoords() {
-    const x = clamp(
-      Math.round(this.normX * window.innerWidth),
-      0,
-      Math.max(0, window.innerWidth - 1)
-    );
-    const y = clamp(
-      Math.round(this.normY * window.innerHeight),
-      0,
-      Math.max(0, window.innerHeight - 1)
-    );
+    const vw = Math.max(1, window.innerWidth || 1);
+    const vh = Math.max(1, window.innerHeight || 1);
+    const nx = safeNorm(this.normX, 0.5);
+    const ny = safeNorm(this.normY, 0.5);
+    const x = clamp(Math.round(nx * vw), 0, Math.max(0, vw - 1));
+    const y = clamp(Math.round(ny * vh), 0, Math.max(0, vh - 1));
     return { x, y };
   }
 
-  /**
-   * Sub-pixel floating-point viewport coordinates for jitter-free vector drawing.
-   */
   getExactScreenCoords() {
-    const x = clamp(this.normX * window.innerWidth, 0, Math.max(0, window.innerWidth - 1));
-    const y = clamp(this.normY * window.innerHeight, 0, Math.max(0, window.innerHeight - 1));
+    const vw = Math.max(1, window.innerWidth || 1);
+    const vh = Math.max(1, window.innerHeight || 1);
+    const nx = safeNorm(this.normX, 0.5);
+    const ny = safeNorm(this.normY, 0.5);
+    const x = clamp(nx * vw, 0, Math.max(0, vw - 1));
+    const y = clamp(ny * vh, 0, Math.max(0, vh - 1));
     return { x, y };
   }
 
@@ -685,22 +806,23 @@ export class VirtualCursor {
     return {
       active: this.assistActive,
       lockedTarget: this.lastLockedTarget,
-      lockedLabel: this.lastLockedTarget ? this._describeTarget(this.lastLockedTarget) : null,
+      lockedLabel: this.lastLockedTarget ? describeTargetSafe(this.lastLockedTarget) : null,
     };
   }
 
   /**
-   * Called each frame when a hand IS detected.
-   *
-   * @param {{
-   *   tip: { x: number, y: number },
-   *   gesture: 'IDLE' | 'POINT' | 'CLICK' | 'HOLD' | 'THUMB_UP' | 'THUMB_DOWN',
-   *   rawGesture: 'IDLE' | 'POINT' | 'CLICK' | 'HOLD' | 'THUMB_UP' | 'THUMB_DOWN',
-   *   gestureChanged: boolean,
-   *   timestampMs: number,
-   * }} frame
+   * Called each frame when a pointer hand IS detected.
+   * Accepts either raw camera `tip` (demo mode) or pre-smoothed `preSmoothedNorm`
+   * (Chrome extension offscreen mode, avoiding double-filtering!).
    */
-  update({ tip, gesture, rawGesture, gestureChanged, timestampMs }) {
+  update({
+    tip,
+    preSmoothedNorm = null,
+    gesture,
+    rawGesture,
+    gestureChanged,
+    timestampMs,
+  }) {
     const reentered = !this.handPresent;
     this.handPresent = true;
     this.lastHandSeenTime = timestampMs;
@@ -709,7 +831,18 @@ export class VirtualCursor {
     const beta = this.config.smoothBeta ?? DEFAULT_CURSOR_CONFIG.smoothBeta;
     const dCutoff = this.config.smoothDCutoff ?? DEFAULT_CURSOR_CONFIG.smoothDCutoff;
 
-    const mapped = this.mapCameraToViewportNorm(tip.x, tip.y);
+    const validTip =
+      tip && Number.isFinite(tip.x) && Number.isFinite(tip.y) ? tip : null;
+    const validPreSmoothed =
+      preSmoothedNorm &&
+      Number.isFinite(preSmoothedNorm.x) &&
+      Number.isFinite(preSmoothedNorm.y)
+        ? { x: clamp(preSmoothedNorm.x, 0, 1), y: clamp(preSmoothedNorm.y, 0, 1) }
+        : null;
+
+    const mapped = validTip
+      ? this.mapCameraToViewportNorm(validTip.x, validTip.y)
+      : validPreSmoothed || { x: safeNorm(this.rawNormX, 0.5), y: safeNorm(this.rawNormY, 0.5) };
 
     if (reentered) {
       this.filterX.reset(this.rawNormX, timestampMs);
@@ -720,7 +853,6 @@ export class VirtualCursor {
       this.aimAssist.reset(this.normX * window.innerWidth, this.normY * window.innerHeight);
     }
 
-    // Cleanly cancel any active HOLD before switching to any non-HOLD state (including scroll!)
     if (gestureChanged && this.isHolding && gesture !== GESTURES.HOLD) {
       this._endHoldIfActive();
     }
@@ -728,7 +860,6 @@ export class VirtualCursor {
       this.isAnnotatingHold = false;
     }
 
-    // Stop continuous scroll immediately when leaving THUMB_UP / THUMB_DOWN
     if (this.scrollDirection && !isScrollGesture(gesture)) {
       this._stopScroll();
     }
@@ -736,29 +867,32 @@ export class VirtualCursor {
     this.state = gesture;
 
     if (gesture === GESTURES.POINT) {
-      // Freeze during transition frames when the user is changing fingers toward
-      // CLICK, HOLD, or THUMB_UP/DOWN so the cursor stays locked on the target.
       if (rawGesture === GESTURES.POINT) {
         if (gestureChanged) {
-          this.filterX.reset(mapped.x, timestampMs);
-          this.filterY.reset(mapped.y, timestampMs);
-          this.prevRawPx = mapped.x * window.innerWidth;
-          this.prevRawPy = mapped.y * window.innerHeight;
+          const resetSrc = validPreSmoothed || mapped;
+          this.filterX.reset(resetSrc.x, timestampMs);
+          this.filterY.reset(resetSrc.y, timestampMs);
+          this.prevRawPx = resetSrc.x * window.innerWidth;
+          this.prevRawPy = resetSrc.y * window.innerHeight;
           this.prevRawTimeMs = timestampMs;
           this.aimAssist.reset(this.prevRawPx, this.prevRawPy);
         }
 
-        // 1. One Euro smoothing -> raw hand-driven source of truth
-        this.rawNormX = clamp(
-          this.filterX.filter(mapped.x, timestampMs, minCutoff, beta, dCutoff),
-          0,
-          1
-        );
-        this.rawNormY = clamp(
-          this.filterY.filter(mapped.y, timestampMs, minCutoff, beta, dCutoff),
-          0,
-          1
-        );
+        if (validPreSmoothed) {
+          this.rawNormX = clamp(validPreSmoothed.x, 0, 1);
+          this.rawNormY = clamp(validPreSmoothed.y, 0, 1);
+        } else {
+          this.rawNormX = clamp(
+            this.filterX.filter(mapped.x, timestampMs, minCutoff, beta, dCutoff),
+            0,
+            1
+          );
+          this.rawNormY = clamp(
+            this.filterY.filter(mapped.y, timestampMs, minCutoff, beta, dCutoff),
+            0,
+            1
+          );
+        }
 
         const vw = Math.max(1, window.innerWidth);
         const vh = Math.max(1, window.innerHeight);
@@ -773,8 +907,8 @@ export class VirtualCursor {
         this.prevRawPy = rawPy;
         this.prevRawTimeMs = timestampMs;
 
-        // 2. Aim Assist layer — automatically OFF while in annotation mode so lines aren't distorted
-        if (this.annotationActive) {
+        // Disable Aim Assist while annotating or while custom context menu is open
+        if (this.annotationActive || this.ctxMenuOpen) {
           this.aimAssist.clearVisualHighlight();
           this.normX = this.rawNormX;
           this.normY = this.rawNormY;
@@ -805,7 +939,6 @@ export class VirtualCursor {
           this._dispatchMove(timestampMs);
         }
       } else {
-        // Transitioning out of POINT: keep cursor frozen at last POINT position
         this.normX = this.lastPointNorm.x;
         this.normY = this.lastPointNorm.y;
         this._renderCursor(true, false);
@@ -814,12 +947,10 @@ export class VirtualCursor {
     }
 
     if (gesture === GESTURES.CLICK) {
-      // Freeze at the last stable POINT position
       this.normX = this.lastPointNorm.x;
       this.normY = this.lastPointNorm.y;
       this._renderCursor(true, false);
 
-      // Suspend page clicks while in annotation mode
       if (this.annotationActive) return;
 
       if (gestureChanged) {
@@ -832,11 +963,27 @@ export class VirtualCursor {
       return;
     }
 
+    if (gesture === GESTURES.RIGHT_CLICK) {
+      // Freeze at last stable POINT position (raising pinky shifts index tip)
+      this.normX = this.lastPointNorm.x;
+      this.normY = this.lastPointNorm.y;
+      this._renderCursor(true, false);
+
+      if (this.annotationActive) return;
+
+      if (gestureChanged) {
+        const cooldown =
+          this.config.rightClickCooldownMs ?? DEFAULT_CURSOR_CONFIG.rightClickCooldownMs;
+        if (timestampMs - this.lastRightClickTime >= cooldown) {
+          this.lastRightClickTime = timestampMs;
+          this._triggerRightClick();
+        }
+      }
+      return;
+    }
+
     if (gesture === GESTURES.HOLD) {
       if (this.annotationActive) {
-        // Annotation mode HOLD: move smoothly for drawing without dispatching page pointer events.
-        // Freeze on transition frames (rawGesture !== HOLD) so folding fingers to stop drawing
-        // never adds a stray hook/tail to the end of a stroke or distorts a circle's final radius.
         if (gestureChanged || !this.isAnnotatingHold) {
           this.isAnnotatingHold = true;
           this.normX = this.lastPointNorm.x;
@@ -873,7 +1020,6 @@ export class VirtualCursor {
           this.lastPointNorm = { x: this.normX, y: this.normY };
           this._renderCursor(true, false);
         } else {
-          // Releasing HOLD (rawGesture switched to POINT/IDLE/etc.): freeze in place
           this.normX = this.lastPointNorm.x;
           this.normY = this.lastPointNorm.y;
           this._renderCursor(true, false);
@@ -882,7 +1028,7 @@ export class VirtualCursor {
       }
 
       if (gestureChanged || !this.isHolding) {
-        // Freeze at last assisted POINT position so raising 3 fingers doesn't shift grab point
+        this.closeContextMenu();
         this.normX = this.lastPointNorm.x;
         this.normY = this.lastPointNorm.y;
         this.holdOffset = {
@@ -896,7 +1042,6 @@ export class VirtualCursor {
         this._renderCursor(true, false);
         this._startHold();
       } else {
-        // During HOLD: follow hand directly (no aim-assist pull while dragging)
         const targetX = clamp(mapped.x + this.holdOffset.dx, 0, 1);
         const targetY = clamp(mapped.y + this.holdOffset.dy, 0, 1);
         this.normX = clamp(
@@ -920,7 +1065,7 @@ export class VirtualCursor {
     }
 
     if (isScrollGesture(gesture)) {
-      // Freeze cursor at last POINT position so hand-shape change doesn't jump off container
+      this.closeContextMenu();
       this.normX = this.lastPointNorm.x;
       this.normY = this.lastPointNorm.y;
       this.assistActive = false;
@@ -935,15 +1080,12 @@ export class VirtualCursor {
       return;
     }
 
-    // IDLE: keep cursor parked where it is, no actions
+    // IDLE / OPEN_PALM / FIST / OK_SIGN
     this.assistActive = false;
     this.aimAssist.clearVisualHighlight();
     this._renderCursor(true, false);
   }
 
-  /**
-   * Called each frame when NO hand is detected.
-   */
   updateNoHand(timestampMs) {
     const hideDelay = this.config.noHandHideDelayMs ?? DEFAULT_CURSOR_CONFIG.noHandHideDelayMs;
     const elapsed = this.lastHandSeenTime > 0 ? timestampMs - this.lastHandSeenTime : Infinity;
@@ -964,6 +1106,7 @@ export class VirtualCursor {
   }
 
   hide() {
+    this.closeContextMenu();
     this._stopScroll();
     this._endHoldIfActive();
     this._clearHover();
@@ -994,149 +1137,84 @@ export class VirtualCursor {
     }
   }
 
-  _playRipple() {
+  _playRipple(isRight = false) {
     if (!this.rippleEl) return;
-    this.rippleEl.classList.remove('is-rippling');
+    this.rippleEl.classList.remove('is-rippling', 'is-right-rippling');
     void this.rippleEl.offsetWidth;
-    this.rippleEl.classList.add('is-rippling');
+    this.rippleEl.classList.add(isRight ? 'is-right-rippling' : 'is-rippling');
   }
 
-  _getTargetAt(x, y) {
-    return document.elementFromPoint(x, y) || document.body;
+  _resolvePoint(x, y) {
+    return resolveElementAtPoint(x, y, this.ctxMenuOpen ? this.root : null);
   }
 
-  /**
-   * Resolve the target + event coordinates for CLICK or HOLD start.
-   * When aim assist has a valid locked target, dispatch directly to it so
-   * tiny targets never miss even if the cursor stopped right at their edge.
-   */
   _resolveActionTarget() {
     const { x, y } = this.getScreenCoords();
-    const locked = this.lastLockedTarget;
 
+    // If custom context menu is open, always check menu items first
+    if (this.ctxMenuOpen) {
+      const hit = resolveElementAtPoint(x, y, this.root);
+      return {
+        target: hit.target,
+        x: hit.clientX,
+        y: hit.clientY,
+        view: hit.view,
+        assisted: false,
+        inShadowMenu: hit.inShadowMenu,
+      };
+    }
+
+    const locked = this.lastLockedTarget;
     if (locked && locked.isConnected && typeof locked.getBoundingClientRect === 'function') {
       const rect = locked.getBoundingClientRect();
       if (rect.width > 0 && rect.height > 0) {
         const clampedX = Math.round(clamp(x, rect.left + 1, rect.right - 1));
         const clampedY = Math.round(clamp(y, rect.top + 1, rect.bottom - 1));
-        return { target: locked, x: clampedX, y: clampedY, assisted: true };
+        return {
+          target: locked,
+          x: clampedX,
+          y: clampedY,
+          view: window,
+          assisted: true,
+          inShadowMenu: false,
+        };
       }
     }
 
-    return { target: this._getTargetAt(x, y), x, y, assisted: false };
-  }
-
-  _describeTarget(el) {
-    if (!el) return 'none';
-    if (el === window) return 'window';
-    const label =
-      el.dataset?.targetName ||
-      el.getAttribute?.('aria-label') ||
-      (el.id ? `#${el.id}` : '') ||
-      el.textContent?.trim().slice(0, 24) ||
-      el.tagName.toLowerCase();
-    return label;
-  }
-
-  _makeEventInit(x, y, overrides = {}) {
+    const hit = resolveElementAtPoint(x, y, null);
     return {
-      bubbles: true,
-      cancelable: true,
-      composed: true,
-      view: window,
-      clientX: x,
-      clientY: y,
-      screenX: x,
-      screenY: y,
-      button: 0,
-      buttons: this.isHolding ? 1 : 0,
-      pointerId: 1,
-      pointerType: 'mouse',
-      isPrimary: true,
-      ...overrides,
+      target: hit.target,
+      x: hit.clientX,
+      y: hit.clientY,
+      view: hit.view,
+      assisted: false,
+      inShadowMenu: false,
     };
-  }
-
-  _updateHover(target, x, y) {
-    if (target === this.hoveredElement) return;
-
-    const prev = this.hoveredElement;
-    const prevChain = getAncestorChain(prev);
-    const nextChain = getAncestorChain(target);
-    const nextSet = new Set(nextChain);
-    const prevSet = new Set(prevChain);
-
-    if (prev) {
-      prev.dispatchEvent(
-        new PointerEvent('pointerout', this._makeEventInit(x, y, { relatedTarget: target }))
-      );
-      prev.dispatchEvent(
-        new MouseEvent('mouseout', this._makeEventInit(x, y, { relatedTarget: target }))
-      );
-      for (const el of prevChain) {
-        if (!nextSet.has(el)) {
-          delete el.dataset.airHover;
-          el.dispatchEvent(
-            new PointerEvent(
-              'pointerleave',
-              this._makeEventInit(x, y, { bubbles: false, cancelable: false, relatedTarget: target })
-            )
-          );
-          el.dispatchEvent(
-            new MouseEvent(
-              'mouseleave',
-              this._makeEventInit(x, y, { bubbles: false, cancelable: false, relatedTarget: target })
-            )
-          );
-        }
-      }
-    }
-
-    this.hoveredElement = target;
-
-    if (target) {
-      target.dispatchEvent(
-        new PointerEvent('pointerover', this._makeEventInit(x, y, { relatedTarget: prev }))
-      );
-      target.dispatchEvent(
-        new MouseEvent('mouseover', this._makeEventInit(x, y, { relatedTarget: prev }))
-      );
-      for (let i = nextChain.length - 1; i >= 0; i--) {
-        const el = nextChain[i];
-        if (!prevSet.has(el)) {
-          el.dataset.airHover = 'true';
-          el.dispatchEvent(
-            new PointerEvent(
-              'pointerenter',
-              this._makeEventInit(x, y, { bubbles: false, cancelable: false, relatedTarget: prev })
-            )
-          );
-          el.dispatchEvent(
-            new MouseEvent(
-              'mouseenter',
-              this._makeEventInit(x, y, { bubbles: false, cancelable: false, relatedTarget: prev })
-            )
-          );
-        }
-      }
-    }
   }
 
   _clearHover() {
     if (!this.hoveredElement) return;
     const { x, y } = this.getScreenCoords();
-    this._updateHover(null, x, y);
+    this.dispatcher.updateHover(this.hoveredElement, null, x, y, { isHolding: this.isHolding });
+    this.hoveredElement = null;
   }
 
   _dispatchMove(timestampMs) {
     const { x, y } = this.getScreenCoords();
-    const target = this._getTargetAt(x, y);
+    const hit = this._resolvePoint(x, y);
 
-    this._updateHover(target, x, y);
+    if (hit.target !== this.hoveredElement) {
+      this.dispatcher.updateHover(this.hoveredElement, hit.target, hit.clientX, hit.clientY, {
+        view: hit.view,
+        isHolding: this.isHolding,
+      });
+      this.hoveredElement = hit.target;
+    }
 
-    const moveInit = this._makeEventInit(x, y);
-    target.dispatchEvent(new PointerEvent('pointermove', moveInit));
-    target.dispatchEvent(new MouseEvent('mousemove', moveInit));
+    this.dispatcher.move(hit.target, hit.clientX, hit.clientY, {
+      view: hit.view,
+      isHolding: this.isHolding,
+    });
 
     if (this.onEvent && timestampMs - this.lastMoveLogTime >= 650) {
       this.lastMoveLogTime = timestampMs;
@@ -1144,70 +1222,223 @@ export class VirtualCursor {
         type: 'move',
         x,
         y,
-        target: this._describeTarget(target),
+        target: describeTargetSafe(hit.target),
         detail: this.isHolding ? 'dragging' : this.assistActive ? 'assisted' : 'pointing',
       });
     }
   }
 
   _triggerClick() {
-    const { target, x, y, assisted } = this._resolveActionTarget();
+    const { target, x, y, view, assisted, inShadowMenu } = this._resolveActionTarget();
 
-    this._updateHover(target, x, y);
-    this._playRipple();
-
-    const downInit = this._makeEventInit(x, y, { buttons: 1 });
-    const upInit = this._makeEventInit(x, y, { buttons: 0 });
-
-    if (target.dataset) target.dataset.airActive = 'true';
-    target.dispatchEvent(new PointerEvent('pointerdown', downInit));
-    target.dispatchEvent(new MouseEvent('mousedown', downInit));
-
-    if (typeof target.focus === 'function') {
-      try {
-        target.focus({ preventScroll: true });
-      } catch {
-        // Ignore focus errors on non-focusable nodes
-      }
+    // Clicking outside an open custom context menu dismisses it
+    if (this.ctxMenuOpen && !inShadowMenu) {
+      this.closeContextMenu();
     }
 
-    target.dispatchEvent(new PointerEvent('pointerup', upInit));
-    target.dispatchEvent(new MouseEvent('mouseup', upInit));
-    target.dispatchEvent(new MouseEvent('click', upInit));
+    if (target !== this.hoveredElement) {
+      this.dispatcher.updateHover(this.hoveredElement, target, x, y, { view });
+      this.hoveredElement = target;
+    }
 
-    setTimeout(() => {
-      if (target.dataset) delete target.dataset.airActive;
-    }, 140);
+    this._playRipple(false);
+    this.dispatcher.leftClick(target, x, y, { view });
 
     if (this.onEvent) {
       this.onEvent({
         type: 'click',
         x,
         y,
-        target: this._describeTarget(target),
+        target: describeTargetSafe(target),
         detail: assisted ? 'aim-assisted' : undefined,
       });
     }
   }
 
+  _triggerRightClick() {
+    this.closeContextMenu();
+    const { target, x, y, view, assisted } = this._resolveActionTarget();
+
+    if (target !== this.hoveredElement) {
+      this.dispatcher.updateHover(this.hoveredElement, target, x, y, { view });
+      this.hoveredElement = target;
+    }
+
+    this._playRipple(true);
+    const { defaultPrevented } = this.dispatcher.rightClick(target, x, y, { view });
+
+    // If the page did NOT handle contextmenu itself, open Air Mouse's custom Shadow DOM menu
+    if (!defaultPrevented) {
+      const screenPos = this.getScreenCoords();
+      this._openContextMenu(screenPos.x, screenPos.y, target);
+    }
+
+    if (this.onEvent) {
+      this.onEvent({
+        type: 'right click',
+        x,
+        y,
+        target: describeTargetSafe(target),
+        detail: defaultPrevented
+          ? 'page handled'
+          : assisted
+            ? 'custom menu (aim-assisted)'
+            : 'custom menu',
+      });
+    }
+  }
+
+  // --- Custom Context Menu (Shadow DOM isolated, controlled by Air Mouse POINT + CLICK) ---
+
+  _openContextMenu(x, y, target) {
+    if (!this.ctxMenuEl) return;
+
+    const linkEl = typeof target?.closest === 'function' ? target.closest('a[href]') : null;
+    const linkHref = linkEl?.href || null;
+
+    // Privacy: never copy text when focused/right-clicked on a password field
+    const activeEl = typeof document !== 'undefined' ? document.activeElement : null;
+    const inPassword = isPasswordField(target) || isPasswordField(activeEl);
+    const selectedText = !inPassword && typeof window.getSelection === 'function'
+      ? window.getSelection()?.toString() || ''
+      : '';
+
+    const items = [
+      {
+        label: 'Back',
+        action: () => {
+          this.closeContextMenu();
+          window.history.back();
+        },
+      },
+      {
+        label: 'Forward',
+        action: () => {
+          this.closeContextMenu();
+          window.history.forward();
+        },
+      },
+      {
+        label: 'Reload',
+        action: () => {
+          this.closeContextMenu();
+          window.location.reload();
+        },
+      },
+    ];
+
+    if (selectedText.trim().length > 0) {
+      items.push({
+        label: 'Copy selected text',
+        action: async () => {
+          this.closeContextMenu();
+          await this._copyTextSafely(selectedText);
+        },
+      });
+    }
+
+    if (linkHref && /^https?:\/\//i.test(linkHref)) {
+      items.push({
+        label: 'Open link in new tab',
+        action: () => {
+          this.closeContextMenu();
+          if (this.onOpenLink) {
+            this.onOpenLink(linkHref);
+            this.showToast('Opened link in new tab');
+          } else {
+            const opened = window.open(linkHref, '_blank', 'noopener,noreferrer');
+            if (!opened) {
+              this.showToast('This page needs a real click (pop-up blocked)', 'warn');
+            }
+          }
+        },
+      });
+    }
+
+    items.push({
+      label: 'Cancel',
+      cancel: true,
+      action: () => this.closeContextMenu(),
+    });
+
+    this.ctxMenuEl.innerHTML = '';
+    for (const item of items) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = item.cancel
+        ? 'air-mouse-ctx-item air-mouse-ctx-item--cancel'
+        : 'air-mouse-ctx-item';
+      btn.textContent = item.label;
+      btn.dataset.airMenuInteractive = 'true';
+      btn.dataset.targetName = `Menu: ${item.label}`;
+      btn.addEventListener('click', (e) => {
+        if (!e.isTrusted) e.stopPropagation();
+        item.action();
+      });
+      this.ctxMenuEl.appendChild(btn);
+    }
+
+    this.ctxMenuEl.hidden = false;
+    this.ctxMenuOpen = true;
+
+    // Clamp menu position inside viewport
+    const menuW = this.ctxMenuEl.offsetWidth || 205;
+    const menuH = this.ctxMenuEl.offsetHeight || items.length * 38 + 16;
+    const clampedX = Math.max(8, Math.min(window.innerWidth - menuW - 8, x));
+    const clampedY = Math.max(8, Math.min(window.innerHeight - menuH - 8, y));
+    this.ctxMenuEl.style.left = `${clampedX}px`;
+    this.ctxMenuEl.style.top = `${clampedY}px`;
+  }
+
+  closeContextMenu() {
+    if (!this.ctxMenuOpen || !this.ctxMenuEl) return;
+    this.ctxMenuOpen = false;
+    this.ctxMenuEl.hidden = true;
+    this.ctxMenuEl.innerHTML = '';
+  }
+
+  async _copyTextSafely(text) {
+    try {
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        await navigator.clipboard.writeText(text);
+        this.showToast('Copied to clipboard');
+        return;
+      }
+    } catch {
+      // Fall through to execCommand fallback
+    }
+
+    try {
+      const ok = typeof document.execCommand === 'function' && document.execCommand('copy');
+      if (ok) {
+        this.showToast('Copied to clipboard');
+        return;
+      }
+    } catch {
+      // Fall through to warning toast
+    }
+
+    this.showToast('This page needs a real click (clipboard access blocked)', 'warn');
+  }
+
   _startHold() {
-    const { target, x, y, assisted } = this._resolveActionTarget();
+    const { target, x, y, view, assisted } = this._resolveActionTarget();
 
     this.isHolding = true;
     this.pressedElement = target;
-    this._updateHover(target, x, y);
+    if (target !== this.hoveredElement) {
+      this.dispatcher.updateHover(this.hoveredElement, target, x, y, { view, isHolding: true });
+      this.hoveredElement = target;
+    }
 
-    const downInit = this._makeEventInit(x, y, { buttons: 1 });
-    if (target.dataset) target.dataset.airActive = 'true';
-    target.dispatchEvent(new PointerEvent('pointerdown', downInit));
-    target.dispatchEvent(new MouseEvent('mousedown', downInit));
+    this.dispatcher.holdStart(target, x, y, { view });
 
     if (this.onEvent) {
       this.onEvent({
         type: 'hold start',
         x,
         y,
-        target: this._describeTarget(target),
+        target: describeTargetSafe(target),
         detail: assisted ? 'aim-assisted' : undefined,
       });
     }
@@ -1216,7 +1447,7 @@ export class VirtualCursor {
   _endHoldIfActive() {
     if (!this.isHolding) return;
     const { x, y } = this.getScreenCoords();
-    const target = this._getTargetAt(x, y);
+    const hit = this._resolvePoint(x, y);
 
     this.isHolding = false;
     if (this.pressedElement?.dataset) {
@@ -1224,21 +1455,17 @@ export class VirtualCursor {
     }
     this.pressedElement = null;
 
-    const upInit = this._makeEventInit(x, y, { buttons: 0 });
-    target.dispatchEvent(new PointerEvent('pointerup', upInit));
-    target.dispatchEvent(new MouseEvent('mouseup', upInit));
+    this.dispatcher.holdEnd(hit.target, hit.clientX, hit.clientY, { view: hit.view });
 
     if (this.onEvent) {
       this.onEvent({
         type: 'hold end',
         x,
         y,
-        target: this._describeTarget(target),
+        target: describeTargetSafe(hit.target),
       });
     }
   }
-
-  // --- Continuous THUMB_UP / THUMB_DOWN Scrolling (rAF + delta time) ---
 
   _startScroll(direction, timestampMs) {
     this.scrollDirection = direction;
@@ -1249,9 +1476,9 @@ export class VirtualCursor {
     this.scrollLastLogTime = timestampMs;
 
     const { x, y } = this.getScreenCoords();
-    const under = this._getTargetAt(x, y);
-    const container = findScrollableContainer(under, direction);
-    this.scrollTargetLabel = this._describeTarget(container);
+    const hit = this._resolvePoint(x, y);
+    const container = findScrollableContainer(hit.target, direction);
+    this.scrollTargetLabel = describeTargetSafe(container);
 
     if (this.onEvent) {
       this.onEvent({
@@ -1289,7 +1516,6 @@ export class VirtualCursor {
 
     const heldMs = Math.max(0, now - this.scrollStartTime);
     const p = clamp(heldMs / rampMs, 0, 1);
-    // Gentle smoothstep ease-in from baseSpeed to maxSpeed
     const ease = p * p * (3 - 2 * p);
     const speedPxPerSec = baseSpeed + (maxSpeed - baseSpeed) * ease;
 
@@ -1300,15 +1526,11 @@ export class VirtualCursor {
 
     if (step !== 0) {
       const { x, y } = this.getScreenCoords();
-      const under = this._getTargetAt(x, y);
-      const container = findScrollableContainer(under, this.scrollDirection);
-      this.scrollTargetLabel = this._describeTarget(container);
+      const hit = this._resolvePoint(x, y);
+      const container = findScrollableContainer(hit.target, this.scrollDirection);
+      this.scrollTargetLabel = describeTargetSafe(container);
 
-      if (container === window) {
-        window.scrollBy(0, step);
-      } else {
-        container.scrollTop += step;
-      }
+      this.dispatcher.scroll(container, step);
       this.scrollTotalPx += Math.abs(step);
 
       if (this.onEvent && now - this.scrollLastLogTime >= 750) {
@@ -1351,3 +1573,4 @@ export class VirtualCursor {
     }
   }
 }
+

@@ -84,6 +84,10 @@
             <span><strong>Index + Middle</strong> &rarr; Click</span>
           </div>
           <div class="gesture-chip">
+            <span class="gesture-chip__badge badge--right-click">Index + Pinky</span>
+            <span><strong>Index + Pinky</strong> &rarr; Right Click</span>
+          </div>
+          <div class="gesture-chip">
             <span class="gesture-chip__badge badge--hold">3 Fingers</span>
             <span><strong>Index + Middle + Ring</strong> &rarr; Hold / Drag</span>
           </div>
@@ -127,6 +131,56 @@
           </div>
 
           <div id="drawing-pad" class="drawing-pad" aria-label="Plain white drawing practice area"></div>
+        </article>
+
+        <!-- 0b. Right-Click Zone -->
+        <article class="card">
+          <div class="card__header">
+            <div>
+              <h2 class="card__title">Right-Click Zone</h2>
+              <p class="card__desc">
+                Extend <strong>Index + Pinky</strong> (middle &amp; ring curled) to fire
+                <code>RIGHT_CLICK</code>. The left pad handles <code>contextmenu</code> itself;
+                the right pad opens Air Mouse's fallback context menu.
+              </p>
+            </div>
+            <span id="right-click-readout" class="meta-pill">Last action: none</span>
+          </div>
+
+          <div class="right-click-grid">
+            <div
+              id="custom-ctx-zone"
+              class="right-click-pad right-click-pad--app"
+              data-target-name="App Custom Context Zone"
+            >
+              <strong>App-Handled Context Menu</strong>
+              <p>Calls <code>preventDefault()</code> on <code>contextmenu</code> and opens its own menu.</p>
+              <div id="demo-page-ctx-menu" class="demo-page-ctx-menu" hidden>
+                <button type="button" data-demo-ctx="Pin Item">Pin Item</button>
+                <button type="button" data-demo-ctx="Inspect">Inspect Node</button>
+                <button type="button" data-demo-ctx="Close">Close Menu</button>
+              </div>
+            </div>
+
+            <div
+              id="fallback-ctx-zone"
+              class="right-click-pad"
+              data-target-name="Fallback Context Zone"
+            >
+              <strong>Air Mouse Fallback Menu</strong>
+              <p>Does not cancel <code>contextmenu</code>. Try right-clicking this text or link:</p>
+              <p class="sample-copy-text">Select this sample phrase and right-click to test Copy.</p>
+              <a
+                class="sample-link"
+                href="https://developer.chrome.com/docs/extensions"
+                target="_blank"
+                rel="noopener noreferrer"
+                data-target-name="Chrome Extensions Docs Link"
+              >
+                Chrome Extensions Docs &nearr;
+              </a>
+            </div>
+          </div>
         </article>
 
         <!-- 1. Multi-size Buttons (7 buttons including one tiny) -->

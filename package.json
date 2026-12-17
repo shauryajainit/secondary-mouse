@@ -1,0 +1,15 @@
+{
+  "name": "air-mouse",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Air Mouse — Webcam hand-gesture virtual mouse standalone demo and Chrome MV3 extension",
+  "scripts": {
+    "icons": "python scripts/generate-icons.py",
+    "fetch-assets": "node scripts/fetch-mediapipe.mjs",
+    "build": "node scripts/build.mjs"
+  },
+  "devDependencies": {
+    "esbuild": "^0.25.0"
+  }
+}
+

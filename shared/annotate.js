@@ -1,12 +1,9 @@
 /**
- * annotate.js — Standalone Annotation Mode engine and full-viewport vector canvas overlay.
+ * shared/annotate.js — Standalone Annotation Mode engine and full-viewport vector canvas overlay.
  *
- * Designed to become a Chrome extension content-script overlay: it only requires
- * cursor coordinates, per-hand gesture state, a shared config object, and a canvas
- * (creating its own full-viewport fixed canvas if none is supplied).
- *
- * Stores all drawings as vector objects (freehand strokes + circles) in document
- * coordinates so window resizes, DPR changes, scrolling, and undo never lose data.
+ * Mounts cleanly into either a ShadowRoot (Chrome extension content script) or
+ * document.body (standalone demo page). Stores vector strokes & circles in document
+ * coordinates so window resizes, DPR changes, scrolling, and undo preserve drawings.
  */
 
 import { GESTURES } from './gestures.js';
@@ -26,15 +23,15 @@ export const ANNOTATION_COLOR_PRESETS = Object.freeze([
 ]);
 
 export const DEFAULT_ANNOTATION_CONFIG = Object.freeze({
-  pointerHand: 'right', // 'right' | 'left'
+  pointerHand: 'right',
   annotationColor: '#ef4444',
   annotationWidth: 4,
-  annotateEnterHoldMs: 800, // Hold OK_SIGN on either hand to enter
-  annotateExitHoldMs: 1200, // Hold OPEN_PALM on tool hand to exit
-  annotateUndoHoldMs: 800, // Hold FIST on tool hand to undo
-  drawSmoothing: 0.45, // Extra stroke smoothing (0 = raw, 0.85 = very silky)
-  strokeMinPointDistPx: 3.5, // Ignore consecutive freehand points closer than ~3.5px
-  strokeMaxJumpPx: 180, // Ignore single-frame tracking/hand-swap spike jumps
+  annotateEnterHoldMs: 800,
+  annotateExitHoldMs: 1200,
+  annotateUndoHoldMs: 800,
+  drawSmoothing: 0.45,
+  strokeMinPointDistPx: 3.5,
+  strokeMaxJumpPx: 180,
 });
 
 function clamp(v, min, max) {
@@ -46,14 +43,24 @@ export class AnnotationOverlay {
    * @param {{
    *   config?: object,
    *   canvas?: HTMLCanvasElement | null,
+   *   root?: ShadowRoot | Element | null,
    *   onModeChange?: (active: boolean) => void,
    *   onToolChange?: (tool: 'pen' | 'circle') => void,
    *   onChange?: (summary: { count: number, canUndo: boolean }) => void,
    *   onEvent?: (ev: { type: string, detail: string }) => void,
    * }} [options]
    */
-  constructor({ config = {}, canvas = null, onModeChange, onToolChange, onChange, onEvent } = {}) {
+  constructor({
+    config = {},
+    canvas = null,
+    root = null,
+    onModeChange,
+    onToolChange,
+    onChange,
+    onEvent,
+  } = {}) {
     this.config = config;
+    this.root = root;
     this.onModeChange = onModeChange || (() => {});
     this.onToolChange = onToolChange || (() => {});
     this.onChange = onChange || (() => {});
@@ -62,14 +69,12 @@ export class AnnotationOverlay {
     this.active = false;
     this.tool = TOOLS.PEN;
 
-    /** @type {Array<{ type: 'stroke', color: string, width: number, points: Array<{x:number,y:number}> } | { type: 'circle', color: string, width: number, cx: number, cy: number, radius: number }>} */
     this.items = [];
-    this.activeDrawing = null; // Currently dragged stroke or circle preview
+    this.activeDrawing = null;
     this.liveRadiusPx = 0;
     this._smoothPenX = null;
     this._smoothPenY = null;
 
-    // Charge timers + release latches (prevent double-triggering without release)
     this._enterStartMs = null;
     this._enterLatch = false;
     this._exitStartMs = null;
@@ -111,7 +116,8 @@ export class AnnotationOverlay {
       pointerEvents: 'none',
       zIndex: '2147483645',
     });
-    document.body.appendChild(c);
+    const host = this.root || document.body;
+    host.appendChild(c);
     return c;
   }
 
@@ -136,8 +142,6 @@ export class AnnotationOverlay {
     this.canvas = null;
     this.ctx = null;
   }
-
-  // --- Mode & Vector Operations ---
 
   enter(source = 'gesture') {
     if (this.active) return;
@@ -176,6 +180,8 @@ export class AnnotationOverlay {
     if (this.activeDrawing) {
       this.activeDrawing = null;
       this.liveRadiusPx = 0;
+      this._smoothPenX = null;
+      this._smoothPenY = null;
       this.render();
       return false;
     }
@@ -193,6 +199,8 @@ export class AnnotationOverlay {
   clear(source = 'button') {
     this.activeDrawing = null;
     this.liveRadiusPx = 0;
+    this._smoothPenX = null;
+    this._smoothPenY = null;
     if (this.items.length === 0) {
       this.render();
       return;
@@ -225,25 +233,6 @@ export class AnnotationOverlay {
     this.onEvent({ type: 'annotate', detail: `tool -> ${nextTool}` });
   }
 
-  /**
-   * Main per-frame update.
-   *
-   * @param {{
-   *   cursorPos: { x: number, y: number },
-   *   pointerGesture: string,
-   *   pointerPresent: boolean,
-   *   toolGesture: string,
-   *   toolPresent: boolean,
-   *   timestampMs: number,
-   * }} frame
-   * @returns {{
-   *   active: boolean,
-   *   tool: 'pen' | 'circle',
-   *   isDrawing: boolean,
-   *   liveRadiusPx: number,
-   *   charge: { active: boolean, progress: number, label: string, color: string },
-   * }}
-   */
   update({
     cursorPos,
     pointerGesture,
@@ -272,22 +261,14 @@ export class AnnotationOverlay {
       (pointerPresent && pointerGesture === GESTURES.OK_SIGN) ||
       (toolPresent && toolGesture === GESTURES.OK_SIGN);
 
-    // Release enter latch once neither hand holds OK_SIGN
-    if (this._enterLatch && !eitherOkSign) {
-      this._enterLatch = false;
-    }
-
-    // Release exit latch once tool hand drops OPEN_PALM
+    if (this._enterLatch && !eitherOkSign) this._enterLatch = false;
     if (this._exitLatch && (!toolPresent || toolGesture !== GESTURES.OPEN_PALM)) {
       this._exitLatch = false;
     }
-
-    // Release undo latch once tool hand drops FIST
     if (this._undoLatch && (!toolPresent || toolGesture !== GESTURES.FIST)) {
       this._undoLatch = false;
     }
 
-    // --- 1. Inactive: watch for OK_SIGN held on EITHER hand to ENTER ---
     if (!this.active) {
       if (eitherOkSign && !this._enterLatch) {
         if (this._enterStartMs === null) this._enterStartMs = timestampMs;
@@ -311,7 +292,6 @@ export class AnnotationOverlay {
       };
     }
 
-    // --- 2. Active: tool-hand EXIT (OPEN_PALM ~1.2s) & UNDO (FIST ~0.8s) ---
     if (toolPresent && toolGesture === GESTURES.OPEN_PALM && !this._exitLatch) {
       this._undoStartMs = null;
       if (this._exitStartMs === null) this._exitStartMs = timestampMs;
@@ -351,14 +331,12 @@ export class AnnotationOverlay {
       }
     }
 
-    // --- 3. Tool selection (never switch mid-stroke or mid-circle drag!) ---
     if (!this.activeDrawing) {
       const wantCircle =
         toolPresent && toolGesture === GESTURES.OK_SIGN && !this._enterLatch;
       this._setTool(wantCircle ? TOOLS.CIRCLE : TOOLS.PEN);
     }
 
-    // --- 4. Drawing with pointer hand HOLD ---
     const docX = cursorPos.x + (typeof window !== 'undefined' ? window.scrollX || 0 : 0);
     const docY = cursorPos.y + (typeof window !== 'undefined' ? window.scrollY || 0 : 0);
 
@@ -366,7 +344,6 @@ export class AnnotationOverlay {
       if (!this.activeDrawing) {
         this._beginDrawing(docX, docY);
       } else if (!pointerRawGesture || pointerRawGesture === GESTURES.HOLD) {
-        // Only extend while raw gesture is still HOLD (prevents end-of-stroke release hooks)
         this._extendDrawing(docX, docY);
       }
     } else if (this.activeDrawing) {
@@ -384,7 +361,10 @@ export class AnnotationOverlay {
 
   _beginDrawing(docX, docY) {
     const color = this.config.annotationColor || DEFAULT_ANNOTATION_CONFIG.annotationColor;
-    const width = Math.max(1, Number(this.config.annotationWidth) || DEFAULT_ANNOTATION_CONFIG.annotationWidth);
+    const width = Math.max(
+      1,
+      Number(this.config.annotationWidth) || DEFAULT_ANNOTATION_CONFIG.annotationWidth
+    );
 
     if (this.tool === TOOLS.CIRCLE) {
       this.activeDrawing = {
@@ -409,7 +389,6 @@ export class AnnotationOverlay {
     }
     this._smoothPenX = docX;
     this._smoothPenY = docY;
-
     this.render();
   }
 
@@ -432,11 +411,9 @@ export class AnnotationOverlay {
       this._smoothPenY = docY;
     }
 
-    // Reject single-frame tracking glitches / accidental hand-swap spikes
     const rawStep = Math.hypot(docX - this._smoothPenX, docY - this._smoothPenY);
     if (rawStep > maxJump) return;
 
-    // Exponential moving average for silky, tremor-free ink & circle radius
     this._smoothPenX += (docX - this._smoothPenX) * alpha;
     this._smoothPenY += (docY - this._smoothPenY) * alpha;
     const sx = this._smoothPenX;
@@ -452,7 +429,6 @@ export class AnnotationOverlay {
       return;
     }
 
-    // Freehand stroke: ignore points closer than ~3.5 px to prevent tremor knots
     const minDist = Math.max(
       1,
       this.config.strokeMinPointDistPx ?? DEFAULT_ANNOTATION_CONFIG.strokeMinPointDistPx
@@ -495,8 +471,6 @@ export class AnnotationOverlay {
 
     this.render();
   }
-
-  // --- Vector Rendering ---
 
   render() {
     if (!this.ctx || !this.canvas) return;
@@ -542,7 +516,6 @@ export class AnnotationOverlay {
         ctx.lineTo(pts[1].x, pts[1].y);
         ctx.stroke();
       } else {
-        // Quadratic midpoint smoothing across consecutive points
         ctx.beginPath();
         ctx.moveTo(pts[0].x, pts[0].y);
         for (let i = 1; i < pts.length - 1; i++) {
@@ -561,7 +534,6 @@ export class AnnotationOverlay {
         ctx.stroke();
       }
       if (isPreview) {
-        // Subtle center dot & dashed radius guide while dragging outward
         ctx.beginPath();
         ctx.arc(item.cx, item.cy, Math.max(3, item.width * 0.75), 0, Math.PI * 2);
         ctx.fill();
@@ -581,3 +553,4 @@ export class AnnotationOverlay {
     ctx.restore();
   }
 }
+

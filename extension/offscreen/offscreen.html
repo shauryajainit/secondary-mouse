@@ -1,0 +1,21 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Air Mouse Tracker</title>
+    <link rel="stylesheet" href="./offscreen.css" />
+  </head>
+  <body>
+    <div class="tracker-stage">
+      <video id="webcam-video" autoplay playsinline muted width="640" height="480"></video>
+      <canvas id="overlay-canvas" width="640" height="480"></canvas>
+      <div class="tracker-hud" id="tracker-hud">
+        <span class="dot"></span>
+        <span id="hud-text">Air Mouse Tracker</span>
+      </div>
+    </div>
+    <canvas id="preview-canvas" width="240" height="180" hidden></canvas>
+    <script type="module" src="./offscreen.js"></script>
+  </body>
+</html>
