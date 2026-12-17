@@ -1,0 +1,235 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Hand Gesture RPS</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <header class="app-header">
+      <div class="brand">
+        <span class="brand-icon" aria-hidden="true">✌️</span>
+        <div>
+          <h1>Hand Gesture RPS</h1>
+          <p class="subtitle">Real-time Rock, Paper, Scissors detection powered by MediaPipe HandLandmarker</p>
+        </div>
+      </div>
+
+      <div class="header-actions">
+        <div class="segmented-control" role="group" aria-label="App mode">
+          <button id="modeDetectBtn" class="seg-btn is-active" type="button" aria-pressed="true">
+            Free Detect
+          </button>
+          <button id="modeGameBtn" class="seg-btn" type="button" aria-pressed="false">
+            Play vs CPU
+          </button>
+        </div>
+
+        <button id="cameraToggleBtn" class="btn btn-primary" type="button">
+          <span class="btn-dot" aria-hidden="true"></span>
+          <span id="cameraToggleLabel">Start Camera</span>
+        </button>
+
+        <button
+          id="debugToggleBtn"
+          class="btn btn-secondary"
+          type="button"
+          aria-expanded="false"
+          aria-controls="debugPanel"
+        >
+          Debug
+        </button>
+      </div>
+    </header>
+
+    <div id="errorBanner" class="error-banner" role="alert" hidden>
+      <div class="error-content">
+        <strong id="errorTitle">Error</strong>
+        <p id="errorMessage"></p>
+      </div>
+      <button id="retryBtn" class="btn btn-ghost" type="button" hidden>Retry</button>
+    </div>
+
+    <main class="main-grid">
+      <!-- Mirrored camera feed + landmark canvas overlay -->
+      <section class="camera-section" aria-label="Live camera feed">
+        <div id="videoStage" class="video-stage">
+          <video id="webcamVideo" autoplay playsinline muted></video>
+          <canvas id="overlayCanvas" aria-label="Hand landmarks overlay"></canvas>
+
+          <!-- Top HUD badges -->
+          <div class="hud-top">
+            <div id="handStatusBadge" class="hud-pill status-idle" aria-live="polite">
+              <span class="status-dot" aria-hidden="true"></span>
+              <span id="handStatusText">Camera off</span>
+            </div>
+            <div class="hud-pill hud-mono" aria-label="Frames per second">
+              <span id="fpsValue">0</span> FPS
+            </div>
+          </div>
+
+          <!-- Play vs CPU 3-2-1 Countdown overlay -->
+          <div id="countdownOverlay" class="countdown-overlay" aria-live="assertive" hidden>
+            <div id="countdownNumber" class="countdown-number">3</div>
+            <div id="countdownHint" class="countdown-hint">Get your hand ready!</div>
+          </div>
+
+          <!-- Placeholder / Loading overlay -->
+          <div id="stageOverlay" class="stage-overlay">
+            <div id="stageSpinner" class="spinner" hidden></div>
+            <div id="stageIcon" class="stage-icon" aria-hidden="true">📷</div>
+            <h2 id="stageHeading">Ready to detect gestures</h2>
+            <p id="stageSubtext">Click <strong>Start Camera</strong> to enable your webcam and begin tracking.</p>
+          </div>
+        </div>
+      </section>
+
+      <!-- Gesture readout, Play vs CPU arena & debug telemetry -->
+      <aside class="sidebar">
+        <!-- Play vs Computer Arena Card (shown in Play vs CPU mode) -->
+        <section id="gameCard" class="card game-card" aria-label="Play versus computer" hidden>
+          <div class="card-header">
+            <span class="card-label">Play vs Computer</span>
+            <button id="resetScoreBtn" class="link-btn" type="button">Reset Score</button>
+          </div>
+
+          <div class="scoreboard" aria-label="Match score">
+            <div class="score-cell score-you">
+              <span class="score-label">You</span>
+              <span id="scorePlayer" class="score-value mono">0</span>
+            </div>
+            <div class="score-cell score-draw">
+              <span class="score-label">Draws</span>
+              <span id="scoreDraws" class="score-value mono">0</span>
+            </div>
+            <div class="score-cell score-cpu">
+              <span class="score-label">CPU</span>
+              <span id="scoreCpu" class="score-value mono">0</span>
+            </div>
+          </div>
+
+          <div class="matchup-box" aria-live="polite">
+            <div class="matchup-side">
+              <span class="matchup-tag">You</span>
+              <span id="roundPlayerEmoji" class="matchup-emoji">—</span>
+              <span id="roundPlayerLabel" class="matchup-name">Waiting</span>
+            </div>
+            <div class="matchup-vs">VS</div>
+            <div class="matchup-side">
+              <span class="matchup-tag">CPU</span>
+              <span id="roundCpuEmoji" class="matchup-emoji">—</span>
+              <span id="roundCpuLabel" class="matchup-name">Waiting</span>
+            </div>
+          </div>
+
+          <div id="roundBanner" class="round-banner">
+            Show Rock, Paper, or Scissors when the countdown hits 0.
+          </div>
+
+          <button id="playRoundBtn" class="btn btn-primary btn-block" type="button">
+            Start 3-2-1 Round
+          </button>
+          <p class="game-tip">Tip: Press <kbd>Space</kbd> to start a round hands-free.</p>
+        </section>
+
+        <!-- Live Detected Gesture Card -->
+        <section class="card gesture-card" aria-label="Detected gesture" aria-live="polite">
+          <div class="card-header">
+            <span class="card-label">Detected Gesture</span>
+            <span id="stabilityBadge" class="stability-badge">Waiting</span>
+          </div>
+
+          <div class="gesture-display">
+            <div id="gestureEmoji" class="gesture-emoji" aria-hidden="true">—</div>
+            <div id="gestureName" class="gesture-name">No gesture</div>
+          </div>
+
+          <div class="meter-block">
+            <div class="meter-row">
+              <span>Stability</span>
+              <span id="stabilityText" class="mono">0 / 5 frames</span>
+            </div>
+            <div class="meter-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="stabilityBarTrack">
+              <div id="stabilityBarFill" class="meter-fill"></div>
+            </div>
+          </div>
+
+          <div class="meter-block">
+            <div class="meter-row">
+              <span>Detection Confidence</span>
+              <span id="confidenceText" class="mono">—</span>
+            </div>
+            <div class="meter-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="confidenceBarTrack">
+              <div id="confidenceBarFill" class="meter-fill meter-fill-accent"></div>
+            </div>
+          </div>
+
+          <!-- Gesture Set Toggle (only interactive in Free Detect mode; Play vs CPU locks to RPS) -->
+          <div class="gesture-set-bar">
+            <span class="gesture-set-label">Gesture Set</span>
+            <label class="switch-label" for="extraGesturesToggle">
+              <input id="extraGesturesToggle" type="checkbox" />
+              <span class="switch-track" aria-hidden="true"></span>
+              <span class="switch-text">Extra (👍 ✌️ 👌)</span>
+            </label>
+          </div>
+
+          <div class="gesture-legend" aria-label="Supported gestures">
+            <span class="legend-chip" data-gesture="rock">✊ Rock</span>
+            <span class="legend-chip" data-gesture="paper">✋ Paper</span>
+            <span class="legend-chip" data-gesture="scissors">✌️ Scissors</span>
+            <span class="legend-chip legend-extra" data-gesture="thumbs_up" hidden>👍 Thumbs Up</span>
+            <span class="legend-chip legend-extra" data-gesture="peace" hidden>✌️ Peace</span>
+            <span class="legend-chip legend-extra" data-gesture="ok" hidden>👌 OK</span>
+          </div>
+        </section>
+
+        <!-- Toggleable Debug Panel -->
+        <section id="debugPanel" class="card debug-card" aria-label="Finger extension debug panel" hidden>
+          <div class="card-header">
+            <span class="card-label">Finger Extension Debug</span>
+            <span id="debugRawGesture" class="mono muted">Raw: none</span>
+          </div>
+
+          <ul class="finger-list" id="fingerList">
+            <li class="finger-row" data-finger="thumb">
+              <span class="finger-name">Thumb</span>
+              <span class="finger-ratio mono" id="ratio-thumb">—</span>
+              <span class="finger-state" id="state-thumb">—</span>
+            </li>
+            <li class="finger-row" data-finger="index">
+              <span class="finger-name">Index</span>
+              <span class="finger-ratio mono" id="ratio-index">—</span>
+              <span class="finger-state" id="state-index">—</span>
+            </li>
+            <li class="finger-row" data-finger="middle">
+              <span class="finger-name">Middle</span>
+              <span class="finger-ratio mono" id="ratio-middle">—</span>
+              <span class="finger-state" id="state-middle">—</span>
+            </li>
+            <li class="finger-row" data-finger="ring">
+              <span class="finger-name">Ring</span>
+              <span class="finger-ratio mono" id="ratio-ring">—</span>
+              <span class="finger-state" id="state-ring">—</span>
+            </li>
+            <li class="finger-row" data-finger="pinky">
+              <span class="finger-name">Pinky</span>
+              <span class="finger-ratio mono" id="ratio-pinky">—</span>
+              <span class="finger-state" id="state-pinky">—</span>
+            </li>
+          </ul>
+
+          <p class="debug-note">
+            Fingers: <code>dist(wrist, tip) &gt; dist(wrist, PIP) × 1.08</code>.
+            <span id="debugExtraMetrics" class="mono"></span>
+          </p>
+        </section>
+      </aside>
+    </main>
+  </div>
+
+  <script type="module" src="app.js"></script>
+</body>
+</html>
