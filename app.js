@@ -15,14 +15,18 @@ import {
   classifyGesture,
 } from './gestures.js';
 import { DEFAULT_CURSOR_CONFIG, VirtualCursor } from './cursor.js';
+import { DEFAULT_AIM_ASSIST_CONFIG } from './aimAssist.js';
+import { AnnotationOverlay, DEFAULT_ANNOTATION_CONFIG, TOOLS } from './annotate.js';
 
 /**
  * Single unified configuration object shared across all modules.
- * Adjusting any slider mutates this object live so changes take effect immediately.
+ * Adjusting any slider or toggle mutates this object live so changes take effect immediately.
  */
 const DEFAULT_CONFIG = Object.freeze({
   ...DEFAULT_GESTURE_CONFIG,
   ...DEFAULT_CURSOR_CONFIG,
+  ...DEFAULT_AIM_ASSIST_CONFIG,
+  ...DEFAULT_ANNOTATION_CONFIG,
   showDebugOverlay: true,
 });
 
@@ -30,9 +34,35 @@ const config = { ...DEFAULT_CONFIG };
 
 // --- DOM References ---
 const cameraBtn = document.getElementById('camera-btn');
+const annotateToggleBtn = document.getElementById('annotate-toggle-btn');
 const debugToggle = document.getElementById('debug-overlay-toggle');
 const statusPill = document.getElementById('tracker-status-pill');
 const statusText = document.getElementById('tracker-status-text');
+
+const annotationViewportBorder = document.getElementById('annotation-viewport-border');
+const annotationToolbar = document.getElementById('annotation-toolbar');
+const toolbarColorDot = document.getElementById('toolbar-color-dot');
+const toolbarToolName = document.getElementById('toolbar-tool-name');
+const toolbarCount = document.getElementById('toolbar-count');
+const toolbarUndoBtn = document.getElementById('toolbar-undo-btn');
+const toolbarClearBtn = document.getElementById('toolbar-clear-btn');
+const toolbarExitBtn = document.getElementById('toolbar-exit-btn');
+const padCountPill = document.getElementById('pad-count-pill');
+const padUndoBtn = document.getElementById('pad-undo-btn');
+const padClearBtn = document.getElementById('pad-clear-btn');
+const annotateModeBadge = document.getElementById('annotate-mode-badge');
+
+const pointerHandednessEl = document.getElementById('pointer-handedness');
+const toolHandednessEl = document.getElementById('tool-handedness');
+const toolGestureBadge = document.getElementById('tool-gesture-badge');
+const toolRawGestureText = document.getElementById('tool-raw-gesture-text');
+const toolFingerPills = {
+  thumb: document.querySelector('[data-tool-finger="thumb"]'),
+  index: document.querySelector('[data-tool-finger="index"]'),
+  middle: document.querySelector('[data-tool-finger="middle"]'),
+  ring: document.querySelector('[data-tool-finger="ring"]'),
+  pinky: document.querySelector('[data-tool-finger="pinky"]'),
+};
 
 const errorBanner = document.getElementById('error-banner');
 const errorTitle = document.getElementById('error-banner-title');
@@ -59,6 +89,10 @@ const fingerPills = {
 
 const eventLogEl = document.getElementById('event-log');
 const logClearBtn = document.getElementById('log-clear-btn');
+const assistLockReadout = document.getElementById('assist-lock-readout');
+const microHitsReadout = document.getElementById('micro-hits-readout');
+const aimAssistLayersGroup = document.getElementById('aim-assist-layers');
+const aimAssistPausedBadge = document.getElementById('aim-assist-paused-badge');
 
 // --- Event Log Helpers ---
 const MAX_LOG_ITEMS = 30;
@@ -119,14 +153,87 @@ function clearError() {
 
 errorDismiss.addEventListener('click', clearError);
 
-// --- Core Air Mouse Pipeline ---
-const stabilizer = new GestureStabilizer(config);
+// --- Core Air Mouse Pipeline (Per-Hand Debouncers + Cursor + Annotation Overlay) ---
+const pointerStabilizer = new GestureStabilizer(config);
+const toolStabilizer = new GestureStabilizer(config);
 
 const cursor = new VirtualCursor(config, (ev) => {
   const coords = `(${ev.x}, ${ev.y})`;
   const detail = ev.target ? `${ev.target} ${coords}` : coords;
   appendLog(ev.type, ev.detail ? `${detail} — ${ev.detail}` : detail);
 });
+
+function updateAnnotationUI() {
+  const st = annotator.getState();
+  const toolLabel = st.tool === TOOLS.CIRCLE ? 'Circle' : 'Pen';
+
+  if (annotationViewportBorder) annotationViewportBorder.hidden = !st.active;
+  if (annotationToolbar) annotationToolbar.hidden = !st.active;
+  if (annotateToggleBtn) {
+    annotateToggleBtn.classList.toggle('is-active', st.active);
+    annotateToggleBtn.textContent = st.active ? 'Exit Annotate' : 'Annotate';
+  }
+  if (toolbarToolName) toolbarToolName.textContent = toolLabel;
+  if (toolbarColorDot) toolbarColorDot.style.background = config.annotationColor;
+  if (toolbarCount) {
+    toolbarCount.textContent = `${st.count} ${st.count === 1 ? 'item' : 'items'}`;
+  }
+  if (padCountPill) {
+    padCountPill.textContent = `${st.count} ${st.count === 1 ? 'annotation' : 'annotations'}`;
+  }
+  if (annotateModeBadge) {
+    annotateModeBadge.dataset.active = String(st.active);
+    annotateModeBadge.textContent = st.active ? `ON — ${toolLabel.toUpperCase()}` : 'OFF';
+  }
+  if (aimAssistPausedBadge) {
+    aimAssistPausedBadge.hidden = !st.active;
+  }
+  if (aimAssistLayersGroup) {
+    aimAssistLayersGroup.classList.toggle('is-disabled', !config.aimAssistEnabled || st.active);
+  }
+}
+
+const annotator = new AnnotationOverlay({
+  config,
+  onModeChange: (active) => {
+    cursor.setAnnotationState({
+      active,
+      tool: annotator.tool,
+      isDrawing: false,
+      liveRadiusPx: 0,
+      color: config.annotationColor,
+      charge: { active: false, progress: 0, label: '', color: '#22d3ee' },
+    });
+    updateAnnotationUI();
+  },
+  onToolChange: (tool) => {
+    cursor.setAnnotationState({
+      active: annotator.active,
+      tool,
+      isDrawing: annotator.getState().isDrawing,
+      liveRadiusPx: annotator.liveRadiusPx,
+      color: config.annotationColor,
+    });
+    updateAnnotationUI();
+  },
+  onChange: () => {
+    updateAnnotationUI();
+  },
+  onEvent: (ev) => {
+    appendLog(ev.type, ev.detail);
+  },
+});
+
+updateAnnotationUI();
+
+annotateToggleBtn?.addEventListener('click', () => annotator.toggle('button'));
+toolbarExitBtn?.addEventListener('click', () => annotator.exit('toolbar'));
+toolbarUndoBtn?.addEventListener('click', () => annotator.undo('toolbar'));
+toolbarClearBtn?.addEventListener('click', () => annotator.clear('toolbar'));
+padUndoBtn?.addEventListener('click', () => annotator.undo('button'));
+padClearBtn?.addEventListener('click', () => annotator.clear('button'));
+
+const EMPTY_FINGERS = { thumb: false, index: false, middle: false, ring: false, pinky: false };
 
 function updateFingersUI(fingers, extendedCount) {
   fingersCountEl.textContent = String(extendedCount);
@@ -137,10 +244,27 @@ function updateFingersUI(fingers, extendedCount) {
   }
 }
 
+function updateToolFingersUI(fingers) {
+  for (const [name, el] of Object.entries(toolFingerPills)) {
+    if (el) {
+      el.dataset.extended = fingers[name] ? 'true' : 'false';
+    }
+  }
+}
+
 function setGestureUI(gesture, rawInfo = '--') {
   gestureBadge.dataset.gesture = gesture;
   gestureBadge.textContent = gesture === 'NO_HAND' ? 'NO HAND' : gesture;
   rawGestureText.textContent = rawInfo;
+}
+
+function setToolGestureUI(gesture, rawInfo = '--', sideLabel = 'Not detected') {
+  if (toolGestureBadge) {
+    toolGestureBadge.dataset.gesture = gesture;
+    toolGestureBadge.textContent = gesture === 'NO_HAND' ? 'NO HAND' : gesture;
+  }
+  if (toolRawGestureText) toolRawGestureText.textContent = rawInfo;
+  if (toolHandednessEl) toolHandednessEl.textContent = sideLabel;
 }
 
 const tracker = new HandTracker({
@@ -168,13 +292,15 @@ const tracker = new HandTracker({
       cameraBtn.classList.remove('btn--danger');
       fpsValue.textContent = '0';
       cursorPosValue.textContent = '--,--';
+      if (pointerHandednessEl) pointerHandednessEl.textContent = '--';
       setGestureUI('NO_HAND', '--');
-      updateFingersUI(
-        { thumb: false, index: false, middle: false, ring: false, pinky: false },
-        0
-      );
-      stabilizer.reset();
+      updateFingersUI(EMPTY_FINGERS, 0);
+      setToolGestureUI('NO_HAND', '--', 'Not detected');
+      updateToolFingersUI(EMPTY_FINGERS);
+      pointerStabilizer.reset();
+      toolStabilizer.reset();
       cursor.hide();
+      if (assistLockReadout) assistLockReadout.textContent = 'Lock: none';
     }
   },
   onError: (err) => {
@@ -188,40 +314,107 @@ const tracker = new HandTracker({
     };
     showError(titles[err.code] || 'Air Mouse Error', err.message);
   },
-  onResults: ({ landmarks, fps, timestampMs }) => {
+  onResults: ({ pointerHand, toolHand, fps, timestampMs }) => {
     fpsValue.textContent = String(fps);
 
-    if (!landmarks) {
-      stabilizer.reset();
+    // 1. Pointer Hand (drives cursor)
+    let pointerGesture = GESTURES.IDLE;
+    let pointerRawGesture = GESTURES.IDLE;
+    const pointerPresent = Boolean(pointerHand?.landmarks);
+
+    if (!pointerPresent) {
+      pointerStabilizer.reset();
       cursor.updateNoHand(timestampMs);
+      if (pointerHandednessEl) pointerHandednessEl.textContent = 'Not detected';
       setGestureUI('NO_HAND', 'No hand in frame');
-      updateFingersUI(
-        { thumb: false, index: false, middle: false, ring: false, pinky: false },
-        0
+      if (assistLockReadout) assistLockReadout.textContent = 'Lock: none';
+      updateFingersUI(EMPTY_FINGERS, 0);
+    } else {
+      const { gesture: rawGesture, fingers, extendedCount } = classifyGesture(
+        pointerHand.landmarks,
+        config
       );
-      return;
+      const stable = pointerStabilizer.update(rawGesture);
+      pointerGesture = stable.gesture;
+      pointerRawGesture = rawGesture;
+
+      cursor.update({
+        tip: pointerHand.landmarks[LANDMARK.INDEX_TIP],
+        gesture: stable.gesture,
+        rawGesture,
+        gestureChanged: stable.changed,
+        timestampMs,
+      });
+
+      const { x, y } = cursor.getScreenCoords();
+      cursorPosValue.textContent = `${x}, ${y}`;
+
+      if (pointerHandednessEl) {
+        pointerHandednessEl.textContent = `${pointerHand.handedness} hand`;
+      }
+
+      if (assistLockReadout) {
+        if (annotator.active) {
+          assistLockReadout.textContent = 'Lock: off (annotating)';
+        } else {
+          const info = cursor.getAssistInfo();
+          assistLockReadout.textContent = info.lockedLabel
+            ? `Lock: ${info.lockedLabel}`
+            : 'Lock: none';
+        }
+      }
+
+      const stabilityLabel =
+        rawGesture === stable.gesture
+          ? `${rawGesture} (locked)`
+          : `${rawGesture} (${stable.pendingFrames}/${stable.requiredFrames})`;
+      setGestureUI(stable.gesture, stabilityLabel);
+      updateFingersUI(fingers, extendedCount);
     }
 
-    const { gesture: rawGesture, fingers, extendedCount } = classifyGesture(landmarks, config);
-    const stable = stabilizer.update(rawGesture);
+    // 2. Tool Hand (annotation commands only — never moves cursor)
+    let toolGesture = GESTURES.IDLE;
+    const toolPresent = Boolean(toolHand?.landmarks);
 
-    cursor.update({
-      tip: landmarks[LANDMARK.INDEX_TIP],
-      gesture: stable.gesture,
-      rawGesture,
-      gestureChanged: stable.changed,
+    if (!toolPresent) {
+      toolStabilizer.reset();
+      setToolGestureUI('NO_HAND', '--', 'Not detected');
+      updateToolFingersUI(EMPTY_FINGERS);
+    } else {
+      const { gesture: rawTool, fingers: toolFingers } = classifyGesture(
+        toolHand.landmarks,
+        config
+      );
+      const stableTool = toolStabilizer.update(rawTool);
+      toolGesture = stableTool.gesture;
+
+      const toolStability =
+        rawTool === stableTool.gesture
+          ? `${rawTool} (locked)`
+          : `${rawTool} (${stableTool.pendingFrames}/${stableTool.requiredFrames})`;
+      setToolGestureUI(stableTool.gesture, toolStability, `${toolHand.handedness} hand`);
+      updateToolFingersUI(toolFingers);
+    }
+
+    // 3. Annotation Mode Engine (charge timers, tools, vector strokes & circles)
+    const annState = annotator.update({
+      cursorPos: cursor.getExactScreenCoords(),
+      pointerGesture,
+      pointerRawGesture,
+      pointerPresent,
+      toolGesture,
+      toolPresent,
       timestampMs,
     });
 
-    const { x, y } = cursor.getScreenCoords();
-    cursorPosValue.textContent = `${x}, ${y}`;
-
-    const stabilityLabel =
-      rawGesture === stable.gesture
-        ? `${rawGesture} (locked)`
-        : `${rawGesture} (${stable.pendingFrames}/${stable.requiredFrames})`;
-    setGestureUI(stable.gesture, stabilityLabel);
-    updateFingersUI(fingers, extendedCount);
+    cursor.setAnnotationState({
+      active: annState.active,
+      tool: annState.tool,
+      isDrawing: annState.isDrawing,
+      liveRadiusPx: annState.liveRadiusPx,
+      color: config.annotationColor,
+      charge: annState.charge,
+    });
   },
 });
 
@@ -270,7 +463,117 @@ const sliderBindings = [
     key: 'clickCooldownMs',
     format: (v) => `${Math.round(v)} ms`,
   },
+  {
+    key: 'aimAssistRadius',
+    format: (v) => `${Math.round(v)} px`,
+  },
+  {
+    key: 'aimAssistSnapStrength',
+    format: (v) => `${Math.round(v * 100)}%`,
+  },
+  {
+    key: 'aimAssistSlowdownFactor',
+    format: (v) => `${v.toFixed(2)}×`,
+  },
+  {
+    key: 'scrollBaseSpeed',
+    format: (v) => `${Math.round(v)} px/s`,
+  },
+  {
+    key: 'scrollMaxSpeed',
+    format: (v) => `${Math.round(v)} px/s`,
+  },
+  {
+    key: 'annotationWidth',
+    format: (v) => `${Math.round(v)} px`,
+  },
+  {
+    key: 'drawSmoothing',
+    format: (v) => `${Math.round(v * 100)}%`,
+  },
+  {
+    key: 'okPinchThreshold',
+    format: (v) => v.toFixed(2),
+  },
+  {
+    key: 'annotateEnterHoldMs',
+    format: (v) => `${Math.round(v)} ms`,
+  },
+  {
+    key: 'annotateExitHoldMs',
+    format: (v) => `${Math.round(v)} ms`,
+  },
+  {
+    key: 'annotateUndoHoldMs',
+    format: (v) => `${Math.round(v)} ms`,
+  },
 ];
+
+const toggleKeys = [
+  'aimAssistEnabled',
+  'aimAssistSlowdownEnabled',
+  'aimAssistSnapEnabled',
+  'aimAssistVisualEnabled',
+];
+
+function syncTogglesFromConfig() {
+  for (const key of toggleKeys) {
+    const input = document.getElementById(`toggle-${key}`);
+    if (input) input.checked = Boolean(config[key]);
+  }
+  if (aimAssistLayersGroup) {
+    aimAssistLayersGroup.classList.toggle(
+      'is-disabled',
+      !config.aimAssistEnabled || annotator.active
+    );
+  }
+  document.querySelectorAll('[data-pointer-hand]').forEach((btn) => {
+    btn.classList.toggle('is-selected', btn.dataset.pointerHand === config.pointerHand);
+  });
+  document.querySelectorAll('[data-pen-color]').forEach((btn) => {
+    btn.classList.toggle('is-selected', btn.dataset.penColor === config.annotationColor);
+  });
+  if (toolbarColorDot) toolbarColorDot.style.background = config.annotationColor;
+}
+
+document.querySelectorAll('[data-pointer-hand]').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    config.pointerHand = btn.dataset.pointerHand === 'left' ? 'left' : 'right';
+    syncTogglesFromConfig();
+    appendLog('annotate', `pointer hand -> ${config.pointerHand}`);
+  });
+});
+
+document.querySelectorAll('[data-pen-color]').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    config.annotationColor = btn.dataset.penColor;
+    syncTogglesFromConfig();
+    cursor.setAnnotationState({
+      active: annotator.active,
+      tool: annotator.tool,
+      isDrawing: annotator.getState().isDrawing,
+      liveRadiusPx: annotator.liveRadiusPx,
+      color: config.annotationColor,
+    });
+  });
+});
+
+for (const key of toggleKeys) {
+  const input = document.getElementById(`toggle-${key}`);
+  if (!input) continue;
+  input.addEventListener('change', () => {
+    config[key] = input.checked;
+    if (key === 'aimAssistEnabled' && aimAssistLayersGroup) {
+      aimAssistLayersGroup.classList.toggle(
+        'is-disabled',
+        !config.aimAssistEnabled || annotator.active
+      );
+    }
+    if (!config.aimAssistEnabled || !config.aimAssistVisualEnabled) {
+      cursor.aimAssist.clearVisualHighlight();
+    }
+  });
+}
 
 function syncSlidersFromConfig() {
   for (const { key, format } of sliderBindings) {
@@ -280,6 +583,7 @@ function syncSlidersFromConfig() {
     input.value = String(config[key]);
     output.textContent = format(Number(config[key]));
   }
+  syncTogglesFromConfig();
 }
 
 for (const { key, format } of sliderBindings) {
@@ -453,6 +757,55 @@ dragResetBtn.addEventListener('click', () => {
   dragStatusPill.textContent = 'Ready';
 });
 
+// 7. Aim Assist Micro-Targets Strip (row of close-packed tiny buttons)
+let microHits = 0;
+document.querySelectorAll('[data-micro-target]').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    microHits += 1;
+    if (microHitsReadout) {
+      microHitsReadout.textContent = `Hits: ${microHits} (last #${btn.dataset.microTarget})`;
+    }
+    btn.classList.add('is-hit');
+    setTimeout(() => btn.classList.remove('is-hit'), 500);
+  });
+});
+
+// 8. Inner Scrollable Panel & Window Scroll Readouts
+const innerScrollPanel = document.getElementById('inner-scroll-panel');
+const innerScrollReadout = document.getElementById('inner-scroll-readout');
+const windowScrollReadout = document.getElementById('window-scroll-readout');
+
+if (innerScrollPanel) {
+  const frag = document.createDocumentFragment();
+  for (let i = 1; i <= 24; i++) {
+    const row = document.createElement('div');
+    row.className = 'inner-scroll-item';
+    row.innerHTML = `<span class="inner-scroll-item__num">Row #${String(i).padStart(2, '0')}</span><span class="inner-scroll-item__note">Thumb Up / Down scrolls this box</span>`;
+    frag.appendChild(row);
+  }
+  innerScrollPanel.appendChild(frag);
+
+  const updateInnerPct = () => {
+    const maxScroll = Math.max(1, innerScrollPanel.scrollHeight - innerScrollPanel.clientHeight);
+    const pct = Math.round((innerScrollPanel.scrollTop / maxScroll) * 100);
+    if (innerScrollReadout) innerScrollReadout.textContent = `Scroll: ${pct}%`;
+  };
+  innerScrollPanel.addEventListener('scroll', updateInnerPct, { passive: true });
+}
+
+if (windowScrollReadout) {
+  const updateWindowPct = () => {
+    const maxScroll = Math.max(
+      1,
+      document.documentElement.scrollHeight - window.innerHeight
+    );
+    const pct = Math.round((window.scrollY / maxScroll) * 100);
+    windowScrollReadout.textContent = `Page: ${pct}%`;
+  };
+  window.addEventListener('scroll', updateWindowPct, { passive: true });
+  updateWindowPct();
+}
+
 // Expose a tiny debug handle for testing/inspection without polluting production logic
-window.__airMouse = { config, cursor, stabilizer, tracker };
+window.__airMouse = { config, cursor, pointerStabilizer, toolStabilizer, annotator, tracker };
 

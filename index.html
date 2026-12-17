@@ -28,11 +28,39 @@
           <span class="inline-toggle__label">Debug Overlay</span>
         </label>
 
+        <button
+          id="annotate-toggle-btn"
+          class="btn btn--annotate"
+          type="button"
+          data-target-name="Toggle Annotation Mode"
+        >
+          Annotate
+        </button>
+
         <button id="camera-btn" class="btn btn--primary" type="button" data-target-name="Start Camera">
           Start Camera
         </button>
       </div>
     </header>
+
+    <!-- Full-viewport Annotation Mode Border & Floating Toolbar -->
+    <div id="annotation-viewport-border" class="annotation-viewport-border" aria-hidden="true" hidden></div>
+    <div id="annotation-toolbar" class="annotation-toolbar" role="region" aria-label="Annotation Mode Controls" hidden>
+      <span class="annotation-toolbar__status">
+        <span class="annotation-toolbar__pulse" aria-hidden="true"></span>
+        <strong>Annotating</strong>
+      </span>
+      <span class="annotation-toolbar__tool">
+        <span id="toolbar-color-dot" class="color-dot"></span>
+        <span id="toolbar-tool-name">Pen</span>
+      </span>
+      <span id="toolbar-count" class="annotation-toolbar__count">0 items</span>
+      <div class="annotation-toolbar__actions">
+        <button id="toolbar-undo-btn" class="btn btn--ghost btn--sm" type="button">Undo</button>
+        <button id="toolbar-clear-btn" class="btn btn--ghost btn--sm" type="button">Clear All</button>
+        <button id="toolbar-exit-btn" class="btn btn--danger btn--sm" type="button">Exit</button>
+      </div>
+    </div>
 
     <div id="error-banner" class="error-banner" role="alert" hidden>
       <div class="error-banner__content">
@@ -60,10 +88,46 @@
             <span><strong>Index + Middle + Ring</strong> &rarr; Hold / Drag</span>
           </div>
           <div class="gesture-chip">
+            <span class="gesture-chip__badge badge--thumb-up">Thumb Up</span>
+            <span><strong>Thumb Up</strong> &rarr; Scroll Up</span>
+          </div>
+          <div class="gesture-chip">
+            <span class="gesture-chip__badge badge--thumb-down">Thumb Down</span>
+            <span><strong>Thumb Down</strong> &rarr; Scroll Down</span>
+          </div>
+          <div class="gesture-chip">
+            <span class="gesture-chip__badge badge--annotate">OK Sign 👌</span>
+            <span><strong>Hold 0.8s</strong> &rarr; Annotate / Tool: Circle</span>
+          </div>
+          <div class="gesture-chip">
+            <span class="gesture-chip__badge badge--tool">Tool Hand</span>
+            <span><strong>Fist 0.8s</strong> Undo &middot; <strong>Palm 1.2s</strong> Exit</span>
+          </div>
+          <div class="gesture-chip">
             <span class="gesture-chip__badge badge--idle">Other</span>
-            <span><strong>Fist / Palm</strong> &rarr; Idle</span>
+            <span><strong>Fist / Side Thumb / Palm</strong> &rarr; Idle</span>
           </div>
         </div>
+
+        <!-- 0. Plain White Annotation Practice Area -->
+        <article class="card">
+          <div class="card__header">
+            <div>
+              <h2 class="card__title">Annotation Practice Whiteboard</h2>
+              <p class="card__desc">
+                Hold <strong>OK Sign (👌)</strong> for 0.8s on either hand (or click <strong>Annotate</strong>) to enter.
+                Pointer <strong>HOLD</strong> draws freehand; hold <strong>OK Sign</strong> on your tool hand for circles.
+              </p>
+            </div>
+            <div class="drag-header-actions">
+              <span id="pad-count-pill" class="meta-pill">0 annotations</span>
+              <button id="pad-undo-btn" class="btn btn--ghost btn--sm" type="button">Undo</button>
+              <button id="pad-clear-btn" class="btn btn--ghost btn--sm" type="button">Clear All</button>
+            </div>
+          </div>
+
+          <div id="drawing-pad" class="drawing-pad" aria-label="Plain white drawing practice area"></div>
+        </article>
 
         <!-- 1. Multi-size Buttons (7 buttons including one tiny) -->
         <article class="card">
@@ -148,6 +212,36 @@
               </button>
               <span class="tiny-caption">Tiny (28&times;24px)</span>
             </div>
+          </div>
+        </article>
+
+        <!-- 1b. Aim Assist Tight Targets Row -->
+        <article class="card" id="targets-section">
+          <div class="card__header">
+            <div>
+              <h2 class="card__title">Targets — Aim Assist Precision Strip</h2>
+              <p class="card__desc">
+                Close-packed tiny buttons (24&times;24px, 8px gap) for testing magnetic snap,
+                slowdown friction, hysteresis between neighbours, and fast-flick override.
+              </p>
+            </div>
+            <div class="targets-meta">
+              <span id="assist-lock-readout" class="meta-pill">Lock: none</span>
+              <span id="micro-hits-readout" class="meta-pill">Hits: 0</span>
+            </div>
+          </div>
+
+          <div class="micro-targets-row" aria-label="Row of tiny aim-assist buttons">
+            <button class="micro-target-btn" type="button" data-micro-target="1" data-target-name="Micro Target 1">1</button>
+            <button class="micro-target-btn" type="button" data-micro-target="2" data-target-name="Micro Target 2">2</button>
+            <button class="micro-target-btn" type="button" data-micro-target="3" data-target-name="Micro Target 3">3</button>
+            <button class="micro-target-btn" type="button" data-micro-target="4" data-target-name="Micro Target 4">4</button>
+            <button class="micro-target-btn" type="button" data-micro-target="5" data-target-name="Micro Target 5">5</button>
+            <button class="micro-target-btn" type="button" data-micro-target="6" data-target-name="Micro Target 6">6</button>
+            <button class="micro-target-btn" type="button" data-micro-target="7" data-target-name="Micro Target 7">7</button>
+            <button class="micro-target-btn" type="button" data-micro-target="8" data-target-name="Micro Target 8">8</button>
+            <button class="micro-target-btn" type="button" data-micro-target="9" data-target-name="Micro Target 9">9</button>
+            <button class="micro-target-btn" type="button" data-micro-target="10" data-target-name="Micro Target 10">10</button>
           </div>
         </article>
 
@@ -280,6 +374,50 @@
             </div>
           </div>
         </article>
+
+        <!-- 5. Scroll Testing: Small Scrollable Inner Panel -->
+        <article class="card">
+          <div class="card__header">
+            <div>
+              <h2 class="card__title">Scroll Test — Inner Scrollable Panel</h2>
+              <p class="card__desc">
+                Point inside the panel below, then hold <strong>Thumb Down</strong> or
+                <strong>Thumb Up</strong> to scroll this container independently from the page.
+              </p>
+            </div>
+            <span id="inner-scroll-readout" class="meta-pill">Scroll: 0%</span>
+          </div>
+
+          <div
+            id="inner-scroll-panel"
+            class="inner-scroll-box"
+            tabindex="0"
+            data-target-name="Inner Scroll Panel"
+          ></div>
+        </article>
+
+        <!-- 6. Tall Page Section for Window Scrolling -->
+        <article class="card tall-scroll-section" data-target-name="Tall Page Scroll Track">
+          <div class="card__header">
+            <div>
+              <h2 class="card__title">Page Scroll Track (Window Scroll Test)</h2>
+              <p class="card__desc">
+                Point anywhere outside the inner panel and hold <strong>Thumb Down</strong> /
+                <strong>Thumb Up</strong> to test smooth ramped window scrolling.
+              </p>
+            </div>
+            <span id="window-scroll-readout" class="meta-pill">Page: 0%</span>
+          </div>
+
+          <div class="milestone-track">
+            <div class="milestone-row"><span>0%</span><strong>Start of Page Scroll Track</strong><span>Hold Thumb Down &darr;</span></div>
+            <div class="milestone-row"><span>20%</span><strong>Gentle Ramp Zone</strong><span>Speed increases smoothly over 1.5s</span></div>
+            <div class="milestone-row"><span>40%</span><strong>Mid-Track Checkpoint</strong><span>Cursor stays frozen while scrolling</span></div>
+            <div class="milestone-row"><span>60%</span><strong>Cruising Speed</strong><span>Frame-rate independent rAF delta time</span></div>
+            <div class="milestone-row"><span>80%</span><strong>Approaching Bottom</strong><span>Switch to Thumb Up &uarr; to climb back</span></div>
+            <div class="milestone-row"><span>100%</span><strong>End of Scroll Track</strong><span>Hold Thumb Up &uarr; to return to top</span></div>
+          </div>
+        </article>
       </section>
 
       <!-- RIGHT COLUMN: STATUS PANEL, SETTINGS, EVENT LOG -->
@@ -294,25 +432,59 @@
             </div>
           </div>
 
-          <div class="gesture-readout">
-            <div>
-              <span class="field-label">Active Gesture</span>
-              <div id="gesture-badge" class="gesture-big" data-gesture="NO_HAND">NO HAND</div>
+          <div class="mode-status-bar">
+            <span class="field-label" style="margin:0">Annotation Mode</span>
+            <span id="annotate-mode-badge" class="mode-badge" data-active="false">OFF</span>
+          </div>
+
+          <!-- Pointer Hand Block -->
+          <div class="hand-block">
+            <div class="hand-block__header">
+              <span class="hand-role-tag hand-role-tag--pointer">Pointer Hand</span>
+              <span id="pointer-handedness" class="hand-side-label">--</span>
             </div>
-            <div class="gesture-raw">
-              <span class="field-label">Raw / Stability</span>
-              <div id="raw-gesture-text" class="gesture-raw__value">--</div>
+            <div class="gesture-readout">
+              <div>
+                <div id="gesture-badge" class="gesture-big" data-gesture="NO_HAND">NO HAND</div>
+              </div>
+              <div class="gesture-raw">
+                <div id="raw-gesture-text" class="gesture-raw__value">--</div>
+              </div>
+            </div>
+            <div class="fingers-section">
+              <span class="field-label">Fingers (<span id="fingers-count">0</span>/5)</span>
+              <div class="fingers-row" id="fingers-row">
+                <span class="finger-pill" data-finger="thumb">Thumb</span>
+                <span class="finger-pill" data-finger="index">Index</span>
+                <span class="finger-pill" data-finger="middle">Middle</span>
+                <span class="finger-pill" data-finger="ring">Ring</span>
+                <span class="finger-pill" data-finger="pinky">Pinky</span>
+              </div>
             </div>
           </div>
 
-          <div class="fingers-section">
-            <span class="field-label">Fingers Detected (<span id="fingers-count">0</span>/5)</span>
-            <div class="fingers-row" id="fingers-row">
-              <span class="finger-pill" data-finger="thumb">Thumb</span>
-              <span class="finger-pill" data-finger="index">Index</span>
-              <span class="finger-pill" data-finger="middle">Middle</span>
-              <span class="finger-pill" data-finger="ring">Ring</span>
-              <span class="finger-pill" data-finger="pinky">Pinky</span>
+          <!-- Tool Hand Block -->
+          <div class="hand-block hand-block--tool">
+            <div class="hand-block__header">
+              <span class="hand-role-tag hand-role-tag--tool">Tool Hand</span>
+              <span id="tool-handedness" class="hand-side-label">Not detected</span>
+            </div>
+            <div class="gesture-readout">
+              <div>
+                <div id="tool-gesture-badge" class="gesture-big gesture-big--sm" data-gesture="NO_HAND">NO HAND</div>
+              </div>
+              <div class="gesture-raw">
+                <div id="tool-raw-gesture-text" class="gesture-raw__value">--</div>
+              </div>
+            </div>
+            <div class="fingers-section">
+              <div class="fingers-row" id="tool-fingers-row">
+                <span class="finger-pill" data-tool-finger="thumb">T</span>
+                <span class="finger-pill" data-tool-finger="index">I</span>
+                <span class="finger-pill" data-tool-finger="middle">M</span>
+                <span class="finger-pill" data-tool-finger="ring">R</span>
+                <span class="finger-pill" data-tool-finger="pinky">P</span>
+              </div>
             </div>
           </div>
         </section>
@@ -419,6 +591,240 @@
                 max="1200"
                 step="25"
                 value="400"
+              />
+            </label>
+
+            <hr class="settings-divider" />
+            <div class="settings-subhead">
+              <span class="settings-subhead__title">
+                <span>Aim Assist</span>
+                <span id="aim-assist-paused-badge" class="paused-badge" hidden>Paused (annotating)</span>
+              </span>
+              <label class="mini-switch" data-target-name="Aim Assist Master Toggle">
+                <input type="checkbox" id="toggle-aimAssistEnabled" checked />
+                <span class="mini-switch__track"><span class="mini-switch__thumb"></span></span>
+              </label>
+            </div>
+
+            <div class="layer-toggles" id="aim-assist-layers">
+              <label class="layer-chip" data-target-name="Toggle Slowdown Layer">
+                <input type="checkbox" id="toggle-aimAssistSlowdownEnabled" checked />
+                <span>Slowdown</span>
+              </label>
+              <label class="layer-chip" data-target-name="Toggle Magnetic Snap Layer">
+                <input type="checkbox" id="toggle-aimAssistSnapEnabled" checked />
+                <span>Snap</span>
+              </label>
+              <label class="layer-chip" data-target-name="Toggle Visual Highlight Layer">
+                <input type="checkbox" id="toggle-aimAssistVisualEnabled" checked />
+                <span>Visual</span>
+              </label>
+            </div>
+
+            <label class="slider-row">
+              <div class="slider-row__head">
+                <span>Snap Radius</span>
+                <output id="val-aimAssistRadius">60 px</output>
+              </div>
+              <input
+                type="range"
+                id="slider-aimAssistRadius"
+                min="20"
+                max="140"
+                step="2"
+                value="60"
+              />
+            </label>
+
+            <label class="slider-row">
+              <div class="slider-row__head">
+                <span>Snap Strength</span>
+                <output id="val-aimAssistSnapStrength">55%</output>
+              </div>
+              <input
+                type="range"
+                id="slider-aimAssistSnapStrength"
+                min="0"
+                max="1"
+                step="0.05"
+                value="0.55"
+              />
+            </label>
+
+            <label class="slider-row">
+              <div class="slider-row__head">
+                <span>Slowdown Factor</span>
+                <output id="val-aimAssistSlowdownFactor">0.40&times;</output>
+              </div>
+              <input
+                type="range"
+                id="slider-aimAssistSlowdownFactor"
+                min="0.15"
+                max="1"
+                step="0.05"
+                value="0.4"
+              />
+            </label>
+
+            <hr class="settings-divider" />
+            <div class="settings-subhead">
+              <span>Thumb Scroll</span>
+            </div>
+
+            <label class="slider-row">
+              <div class="slider-row__head">
+                <span>Scroll Base Speed</span>
+                <output id="val-scrollBaseSpeed">180 px/s</output>
+              </div>
+              <input
+                type="range"
+                id="slider-scrollBaseSpeed"
+                min="40"
+                max="500"
+                step="10"
+                value="180"
+              />
+            </label>
+
+            <label class="slider-row">
+              <div class="slider-row__head">
+                <span>Scroll Max Speed</span>
+                <output id="val-scrollMaxSpeed">1100 px/s</output>
+              </div>
+              <input
+                type="range"
+                id="slider-scrollMaxSpeed"
+                min="300"
+                max="2400"
+                step="50"
+                value="1100"
+              />
+            </label>
+
+            <hr class="settings-divider" />
+            <div class="settings-subhead">
+              <span>Annotation &amp; Two-Hand</span>
+            </div>
+
+            <div class="setting-inline-row">
+              <span>Pointer Hand</span>
+              <div class="segmented" role="group" aria-label="Pointer hand selection">
+                <button
+                  type="button"
+                  class="segmented__btn is-selected"
+                  data-pointer-hand="right"
+                >
+                  Right
+                </button>
+                <button
+                  type="button"
+                  class="segmented__btn"
+                  data-pointer-hand="left"
+                >
+                  Left
+                </button>
+              </div>
+            </div>
+
+            <div class="setting-inline-row">
+              <span>Pen Colour</span>
+              <div class="color-swatches" id="pen-color-swatches" role="group" aria-label="Pen colour presets">
+                <button type="button" class="color-swatch is-selected" data-pen-color="#ef4444" style="--swatch:#ef4444" title="Crimson"></button>
+                <button type="button" class="color-swatch" data-pen-color="#38bdf8" style="--swatch:#38bdf8" title="Sky"></button>
+                <button type="button" class="color-swatch" data-pen-color="#f59e0b" style="--swatch:#f59e0b" title="Amber"></button>
+                <button type="button" class="color-swatch" data-pen-color="#22c55e" style="--swatch:#22c55e" title="Emerald"></button>
+                <button type="button" class="color-swatch" data-pen-color="#a855f7" style="--swatch:#a855f7" title="Violet"></button>
+                <button type="button" class="color-swatch" data-pen-color="#0f172a" style="--swatch:#0f172a" title="Ink"></button>
+              </div>
+            </div>
+
+            <label class="slider-row">
+              <div class="slider-row__head">
+                <span>Pen Width</span>
+                <output id="val-annotationWidth">4 px</output>
+              </div>
+              <input
+                type="range"
+                id="slider-annotationWidth"
+                min="1"
+                max="18"
+                step="1"
+                value="4"
+              />
+            </label>
+
+            <label class="slider-row">
+              <div class="slider-row__head">
+                <span>Draw Smoothing</span>
+                <output id="val-drawSmoothing">45%</output>
+              </div>
+              <input
+                type="range"
+                id="slider-drawSmoothing"
+                min="0"
+                max="0.85"
+                step="0.05"
+                value="0.45"
+              />
+            </label>
+
+            <label class="slider-row">
+              <div class="slider-row__head">
+                <span>OK Pinch Threshold</span>
+                <output id="val-okPinchThreshold">0.38</output>
+              </div>
+              <input
+                type="range"
+                id="slider-okPinchThreshold"
+                min="0.20"
+                max="0.60"
+                step="0.02"
+                value="0.38"
+              />
+            </label>
+
+            <label class="slider-row">
+              <div class="slider-row__head">
+                <span>Enter Hold (OK)</span>
+                <output id="val-annotateEnterHoldMs">800 ms</output>
+              </div>
+              <input
+                type="range"
+                id="slider-annotateEnterHoldMs"
+                min="400"
+                max="2000"
+                step="100"
+                value="800"
+              />
+            </label>
+
+            <label class="slider-row">
+              <div class="slider-row__head">
+                <span>Exit Hold (Palm)</span>
+                <output id="val-annotateExitHoldMs">1200 ms</output>
+              </div>
+              <input
+                type="range"
+                id="slider-annotateExitHoldMs"
+                min="600"
+                max="2500"
+                step="100"
+                value="1200"
+              />
+            </label>
+
+            <label class="slider-row">
+              <div class="slider-row__head">
+                <span>Undo Hold (Fist)</span>
+                <output id="val-annotateUndoHoldMs">800 ms</output>
+              </div>
+              <input
+                type="range"
+                id="slider-annotateUndoHoldMs"
+                min="400"
+                max="2000"
+                step="100"
+                value="800"
               />
             </label>
           </div>

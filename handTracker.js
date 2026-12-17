@@ -1,10 +1,12 @@
 /**
- * handTracker.js — MediaPipe Tasks Vision HandLandmarker wrapper (VIDEO mode, 1 hand).
+ * handTracker.js — MediaPipe Tasks Vision HandLandmarker wrapper (VIDEO mode, up to 2 hands).
  *
  * Uses a pinned jsDelivr CDN version of @mediapipe/tasks-vision with zero build step.
- * Decoupled from demo page UI: exposes start(), stop(), and callbacks for frame results,
- * status changes, and errors. Ready to run inside a Chrome extension page/sidepanel.
+ * Flips MediaPipe's handedness labels to match the mirrored camera view, assigns
+ * pointer/tool hand roles, and renders color-coded skeletons on the debug overlay.
  */
+
+import { assignHandRoles } from './gestures.js';
 
 export const MEDIAPIPE_VERSION = '0.10.18';
 export const VISION_BUNDLE_URL = `https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@${MEDIAPIPE_VERSION}/vision_bundle.mjs`;
@@ -22,13 +24,31 @@ export const HAND_CONNECTIONS = Object.freeze([
   [0, 17],                               // Palm base
 ]);
 
+/**
+ * Flip MediaPipe's handedness label because the webcam view is mirrored:
+ * a user's physical right hand is reported as "Left" in unmirrored image space.
+ */
+export function flipHandedness(rawLabel) {
+  const lower = String(rawLabel || '').toLowerCase();
+  if (lower === 'left') return 'right';
+  if (lower === 'right') return 'left';
+  return 'right';
+}
+
 export class HandTracker {
   /**
    * @param {{
    *   videoElement: HTMLVideoElement,
    *   canvasElement?: HTMLCanvasElement | null,
-   *   config?: { activeRegionMargin?: number, showDebugOverlay?: boolean },
-   *   onResults?: (payload: { landmarks: Array<{x:number,y:number,z:number}> | null, fps: number, timestampMs: number }) => void,
+   *   config?: { activeRegionMargin?: number, showDebugOverlay?: boolean, pointerHand?: 'right' | 'left' },
+   *   onResults?: (payload: {
+   *     hands: Array<{ landmarks: Array<{x:number,y:number,z:number}>, handedness: 'left'|'right', rawHandedness: string, score: number }>,
+   *     pointerHand: object | null,
+   *     toolHand: object | null,
+   *     landmarks: Array<{x:number,y:number,z:number}> | null,
+   *     fps: number,
+   *     timestampMs: number,
+   *   }) => void,
    *   onStatus?: (status: { state: 'idle' | 'loading' | 'running' | 'error', message: string }) => void,
    *   onError?: (err: { code: string, message: string, cause?: unknown }) => void,
    * }} options
@@ -97,7 +117,7 @@ export class HandTracker {
           delegate,
         },
         runningMode: 'VIDEO',
-        numHands: 1,
+        numHands: 2,
         minHandDetectionConfidence: 0.55,
         minHandPresenceConfidence: 0.55,
         minTrackingConfidence: 0.55,
@@ -106,7 +126,6 @@ export class HandTracker {
     try {
       this.handLandmarker = await createWithDelegate('GPU');
     } catch (gpuErr) {
-      // Fallback to CPU if WebGL/GPU delegate isn't available on this machine
       console.warn('[Air Mouse] GPU delegate unavailable, falling back to CPU:', gpuErr);
       try {
         this.handLandmarker = await createWithDelegate('CPU');
@@ -134,7 +153,6 @@ export class HandTracker {
     }
 
     try {
-      // Load model and request webcam permission
       await this._ensureModelLoaded();
 
       this.onStatus({ state: 'loading', message: 'Requesting webcam access...' });
@@ -161,7 +179,7 @@ export class HandTracker {
       this._fpsWindowStart = performance.now();
       this.fps = 0;
 
-      this.onStatus({ state: 'running', message: 'Tracking active' });
+      this.onStatus({ state: 'running', message: 'Tracking active (2 hands)' });
       this._loop();
     } catch (rawErr) {
       this.stop();
@@ -239,7 +257,42 @@ export class HandTracker {
     this.ctx.clearRect(0, 0, this.canvas.width, this.canvas.height);
   }
 
-  _drawOverlay(landmarks) {
+  _drawHandSkeleton(landmarks, role) {
+    if (!landmarks || !this.ctx || !this.canvas) return;
+    const { width: w, height: h } = this.canvas;
+    const ctx = this.ctx;
+    const isTool = role === 'tool';
+
+    ctx.save();
+    ctx.strokeStyle = isTool ? 'rgba(192, 132, 252, 0.85)' : 'rgba(56, 189, 248, 0.85)';
+    ctx.lineWidth = 2.5;
+    for (const [startIdx, endIdx] of HAND_CONNECTIONS) {
+      const a = landmarks[startIdx];
+      const b = landmarks[endIdx];
+      ctx.beginPath();
+      ctx.moveTo(a.x * w, a.y * h);
+      ctx.lineTo(b.x * w, b.y * h);
+      ctx.stroke();
+    }
+
+    for (let i = 0; i < landmarks.length; i++) {
+      const pt = landmarks[i];
+      const x = pt.x * w;
+      const y = pt.y * h;
+      const isHighlight = isTool ? i === 4 || i === 8 : i === 8;
+
+      ctx.beginPath();
+      ctx.arc(x, y, isHighlight ? 6.5 : 3.5, 0, Math.PI * 2);
+      ctx.fillStyle = isHighlight ? (isTool ? '#e879f9' : '#22d3ee') : '#f8fafc';
+      ctx.fill();
+      ctx.lineWidth = isHighlight ? 2.5 : 1.5;
+      ctx.strokeStyle = isHighlight ? '#0f172a' : isTool ? '#9333ea' : '#0284c7';
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  _drawOverlay(pointerHand, toolHand) {
     if (!this.ctx || !this.canvas) return;
     const { width: w, height: h } = this.canvas;
     const ctx = this.ctx;
@@ -247,7 +300,7 @@ export class HandTracker {
 
     if (this.config.showDebugOverlay === false) return;
 
-    // Draw active region guide box (matches cursor.js activeRegionMargin)
+    // Active region guide box (matches cursor.js activeRegionMargin)
     const margin = Math.min(0.42, Math.max(0, this.config.activeRegionMargin ?? 0.15));
     const rx = margin * w;
     const ry = margin * h;
@@ -261,37 +314,8 @@ export class HandTracker {
     ctx.strokeRect(rx, ry, rw, rh);
     ctx.restore();
 
-    if (!landmarks) return;
-
-    // Draw skeleton connections
-    ctx.save();
-    ctx.strokeStyle = 'rgba(148, 163, 184, 0.85)';
-    ctx.lineWidth = 2.5;
-    for (const [startIdx, endIdx] of HAND_CONNECTIONS) {
-      const a = landmarks[startIdx];
-      const b = landmarks[endIdx];
-      ctx.beginPath();
-      ctx.moveTo(a.x * w, a.y * h);
-      ctx.lineTo(b.x * w, b.y * h);
-      ctx.stroke();
-    }
-
-    // Draw landmarks
-    for (let i = 0; i < landmarks.length; i++) {
-      const pt = landmarks[i];
-      const x = pt.x * w;
-      const y = pt.y * h;
-      const isIndexTip = i === 8;
-
-      ctx.beginPath();
-      ctx.arc(x, y, isIndexTip ? 7 : 3.5, 0, Math.PI * 2);
-      ctx.fillStyle = isIndexTip ? '#22d3ee' : '#f8fafc';
-      ctx.fill();
-      ctx.lineWidth = isIndexTip ? 2.5 : 1.5;
-      ctx.strokeStyle = isIndexTip ? '#0f172a' : '#0284c7';
-      ctx.stroke();
-    }
-    ctx.restore();
+    if (toolHand?.landmarks) this._drawHandSkeleton(toolHand.landmarks, 'tool');
+    if (pointerHand?.landmarks) this._drawHandSkeleton(pointerHand.landmarks, 'pointer');
   }
 
   _loop = () => {
@@ -305,7 +329,7 @@ export class HandTracker {
       if (this.video.currentTime !== this.lastVideoTime) {
         this.lastVideoTime = this.video.currentTime;
 
-        // Update FPS counter over 500ms windows
+        // Rolling FPS counter over 500ms windows
         this._frameCount += 1;
         const windowMs = now - this._fpsWindowStart;
         if (windowMs >= 500) {
@@ -314,20 +338,40 @@ export class HandTracker {
           this._fpsWindowStart = now;
         }
 
-        let landmarks = null;
+        const hands = [];
         try {
           const result = this.handLandmarker.detectForVideo(this.video, now);
-          landmarks = result?.landmarks?.[0] || null;
+          const rawLandmarks = result?.landmarks || [];
+          const rawHandednesses = result?.handednesses || result?.handedness || [];
+
+          for (let i = 0; i < rawLandmarks.length; i++) {
+            const cat = rawHandednesses[i]?.[0];
+            const rawLabel = cat?.categoryName || 'Right';
+            hands.push({
+              landmarks: rawLandmarks[i],
+              handedness: flipHandedness(rawLabel),
+              rawHandedness: rawLabel,
+              score: cat?.score ?? 1,
+            });
+          }
         } catch (detectErr) {
           console.error('[Air Mouse] Frame detection error:', detectErr);
         }
 
-        this._drawOverlay(landmarks);
-        this.onResults({ landmarks, fps: this.fps, timestampMs: now });
+        const { pointer, tool } = assignHandRoles(hands, this.config.pointerHand || 'right');
+
+        this._drawOverlay(pointer, tool);
+        this.onResults({
+          hands,
+          pointerHand: pointer,
+          toolHand: tool,
+          landmarks: pointer?.landmarks || null,
+          fps: this.fps,
+          timestampMs: now,
+        });
       }
     }
 
     this.rafId = requestAnimationFrame(this._loop);
   };
 }
-
