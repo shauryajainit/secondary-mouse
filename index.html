@@ -1,0 +1,473 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Air Mouse — Hand-Gesture Virtual Mouse</title>
+    <link rel="stylesheet" href="./style.css" />
+  </head>
+  <body>
+    <header class="topbar">
+      <div class="topbar__brand">
+        <div class="brand-mark" aria-hidden="true"></div>
+        <div>
+          <h1 class="topbar__title">Air Mouse</h1>
+          <p class="topbar__subtitle">Webcam Hand-Gesture Virtual Mouse &amp; Calibration Lab</p>
+        </div>
+      </div>
+
+      <div class="topbar__controls">
+        <span id="tracker-status-pill" class="status-pill" data-state="idle">
+          <span class="status-pill__dot"></span>
+          <span id="tracker-status-text">Camera idle</span>
+        </span>
+
+        <label class="inline-toggle" data-target-name="Debug Overlay Toggle">
+          <input type="checkbox" id="debug-overlay-toggle" checked />
+          <span class="inline-toggle__track"><span class="inline-toggle__thumb"></span></span>
+          <span class="inline-toggle__label">Debug Overlay</span>
+        </label>
+
+        <button id="camera-btn" class="btn btn--primary" type="button" data-target-name="Start Camera">
+          Start Camera
+        </button>
+      </div>
+    </header>
+
+    <div id="error-banner" class="error-banner" role="alert" hidden>
+      <div class="error-banner__content">
+        <strong id="error-banner-title">Camera Error</strong>
+        <span id="error-banner-message"></span>
+      </div>
+      <button id="error-banner-dismiss" class="btn btn--ghost btn--sm" type="button">Dismiss</button>
+    </div>
+
+    <main class="layout">
+      <!-- LEFT COLUMN: DUMMY TEST PAGE TARGETS -->
+      <section class="playground" aria-label="Test Targets">
+        <!-- Gesture Guide Strip -->
+        <div class="gesture-strip" aria-label="Gesture Controls">
+          <div class="gesture-chip">
+            <span class="gesture-chip__badge badge--point">1 Finger</span>
+            <span><strong>Index</strong> &rarr; Point</span>
+          </div>
+          <div class="gesture-chip">
+            <span class="gesture-chip__badge badge--click">2 Fingers</span>
+            <span><strong>Index + Middle</strong> &rarr; Click</span>
+          </div>
+          <div class="gesture-chip">
+            <span class="gesture-chip__badge badge--hold">3 Fingers</span>
+            <span><strong>Index + Middle + Ring</strong> &rarr; Hold / Drag</span>
+          </div>
+          <div class="gesture-chip">
+            <span class="gesture-chip__badge badge--idle">Other</span>
+            <span><strong>Fist / Palm</strong> &rarr; Idle</span>
+          </div>
+        </div>
+
+        <!-- 1. Multi-size Buttons (7 buttons including one tiny) -->
+        <article class="card">
+          <div class="card__header">
+            <div>
+              <h2 class="card__title">Precision Button Targets</h2>
+              <p class="card__desc">Test cursor stability and click freeze from XL down to a tiny target.</p>
+            </div>
+            <span id="last-btn-readout" class="meta-pill">Last clicked: none</span>
+          </div>
+
+          <div class="button-showcase">
+            <button
+              class="target-btn target-btn--xl"
+              type="button"
+              data-test-button="XL Target"
+              data-target-name="XL Button"
+            >
+              <span>XL Target</span>
+              <span class="click-badge" data-count>0</span>
+            </button>
+
+            <button
+              class="target-btn target-btn--lg"
+              type="button"
+              data-test-button="Large"
+              data-target-name="Large Button"
+            >
+              <span>Large</span>
+              <span class="click-badge" data-count>0</span>
+            </button>
+
+            <button
+              class="target-btn target-btn--md"
+              type="button"
+              data-test-button="Medium"
+              data-target-name="Medium Button"
+            >
+              <span>Medium</span>
+              <span class="click-badge" data-count>0</span>
+            </button>
+
+            <button
+              class="target-btn target-btn--sm"
+              type="button"
+              data-test-button="Small"
+              data-target-name="Small Button"
+            >
+              <span>Small</span>
+              <span class="click-badge" data-count>0</span>
+            </button>
+
+            <button
+              class="target-btn target-btn--xs"
+              type="button"
+              data-test-button="Compact"
+              data-target-name="Compact Button"
+            >
+              <span>Compact</span>
+              <span class="click-badge" data-count>0</span>
+            </button>
+
+            <button
+              class="target-btn target-btn--pill"
+              type="button"
+              data-test-button="Pill"
+              data-target-name="Pill Button"
+            >
+              <span>Pill</span>
+              <span class="click-badge" data-count>0</span>
+            </button>
+
+            <div class="tiny-wrapper">
+              <button
+                class="target-btn target-btn--tiny"
+                type="button"
+                title="Tiny precision button"
+                data-test-button="Tiny"
+                data-target-name="Tiny Button"
+              >
+                <span data-count>0</span>
+              </button>
+              <span class="tiny-caption">Tiny (28&times;24px)</span>
+            </div>
+          </div>
+        </article>
+
+        <!-- 2. Controls Row: Toggle Switch, Checkbox, Counter Button -->
+        <div class="controls-grid">
+          <article class="card">
+            <h2 class="card__title">Toggle Switch</h2>
+            <p class="card__desc">2-finger click to flip state.</p>
+            <div class="control-body">
+              <label class="switch-control" data-target-name="Toggle Switch">
+                <input type="checkbox" id="test-toggle" />
+                <span class="switch-control__track">
+                  <span class="switch-control__thumb"></span>
+                </span>
+                <span class="switch-control__text">Air Boost</span>
+              </label>
+              <span id="test-toggle-state" class="state-chip">OFF</span>
+            </div>
+          </article>
+
+          <article class="card">
+            <h2 class="card__title">Checkbox</h2>
+            <p class="card__desc">Standard checkbox click target.</p>
+            <div class="control-body">
+              <label class="checkbox-control" data-target-name="Test Checkbox">
+                <input type="checkbox" id="test-checkbox" />
+                <span class="checkbox-control__box" aria-hidden="true"></span>
+                <span>Enable precision check</span>
+              </label>
+              <span id="test-checkbox-state" class="state-chip">Unchecked</span>
+            </div>
+          </article>
+
+          <article class="card">
+            <h2 class="card__title">Counter Button</h2>
+            <p class="card__desc">Tests repeated clicks &amp; cooldown.</p>
+            <div class="counter-body">
+              <div id="counter-value" class="counter-display">0</div>
+              <div class="counter-actions">
+                <button
+                  id="counter-inc-btn"
+                  class="btn btn--primary"
+                  type="button"
+                  data-target-name="Counter +1"
+                >
+                  +1 Count
+                </button>
+                <button
+                  id="counter-reset-btn"
+                  class="btn btn--ghost btn--sm"
+                  type="button"
+                  data-target-name="Counter Reset"
+                >
+                  Reset
+                </button>
+              </div>
+            </div>
+          </article>
+        </div>
+
+        <!-- 3. Hover-Effect Card -->
+        <article
+          id="hover-card"
+          class="card hover-card"
+          data-target-name="Hover Effect Card"
+        >
+          <div class="hover-card__spotlight" aria-hidden="true"></div>
+          <div class="hover-card__content">
+            <div>
+              <span id="hover-status-badge" class="hover-badge">Waiting for pointer</span>
+              <h2 class="card__title">Interactive Hover-Effect Card</h2>
+              <p class="card__desc">
+                Point here with 1 finger to test synthetic <code>mouseover</code>, <code>mouseout</code>,
+                and <code>pointermove</code> hover tracking.
+              </p>
+            </div>
+            <div class="hover-metrics">
+              <div class="metric-box">
+                <span class="metric-box__label">Hover Entries</span>
+                <strong id="hover-count" class="metric-box__value">0</strong>
+              </div>
+              <div class="metric-box">
+                <span class="metric-box__label">Local Coords</span>
+                <strong id="hover-coords" class="metric-box__value">-- , --</strong>
+              </div>
+            </div>
+          </div>
+        </article>
+
+        <!-- 4. Draggable Box Arena -->
+        <article class="card">
+          <div class="card__header">
+            <div>
+              <h2 class="card__title">Hold &amp; Drag Arena</h2>
+              <p class="card__desc">
+                Point at the box, switch to <strong>3 fingers (HOLD)</strong> to grab it, move your hand
+                to drag into the drop zone, then release.
+              </p>
+            </div>
+            <div class="drag-header-actions">
+              <span id="drag-status-pill" class="meta-pill">Ready</span>
+              <button
+                id="drag-reset-btn"
+                class="btn btn--ghost btn--sm"
+                type="button"
+                data-target-name="Reset Drag Box"
+              >
+                Reset Box
+              </button>
+            </div>
+          </div>
+
+          <div id="drag-arena" class="drag-arena" data-target-name="Drag Arena">
+            <div id="drop-zone" class="drop-zone" data-target-name="Drop Zone">
+              <span class="drop-zone__label">Drop Zone</span>
+              <span id="drop-zone-status" class="drop-zone__sub">Drag box here</span>
+            </div>
+
+            <div
+              id="draggable-box"
+              class="draggable-box"
+              tabindex="0"
+              role="button"
+              aria-label="Draggable Box"
+              data-target-name="Draggable Box"
+            >
+              <span class="draggable-box__grip" aria-hidden="true">&#8942;&#8942;</span>
+              <strong>Drag Me</strong>
+              <span id="drag-box-coords" class="draggable-box__coords">x: 24, y: 24</span>
+            </div>
+          </div>
+        </article>
+      </section>
+
+      <!-- RIGHT COLUMN: STATUS PANEL, SETTINGS, EVENT LOG -->
+      <aside class="sidebar" aria-label="Status and Settings">
+        <!-- Status Panel -->
+        <section class="card status-card">
+          <div class="card__header">
+            <h2 class="card__title">Live Telemetry</h2>
+            <div class="telemetry-mini">
+              <span class="telemetry-mini__item">FPS <strong id="fps-value">0</strong></span>
+              <span class="telemetry-mini__item">Pos <strong id="cursor-pos-value">--,--</strong></span>
+            </div>
+          </div>
+
+          <div class="gesture-readout">
+            <div>
+              <span class="field-label">Active Gesture</span>
+              <div id="gesture-badge" class="gesture-big" data-gesture="NO_HAND">NO HAND</div>
+            </div>
+            <div class="gesture-raw">
+              <span class="field-label">Raw / Stability</span>
+              <div id="raw-gesture-text" class="gesture-raw__value">--</div>
+            </div>
+          </div>
+
+          <div class="fingers-section">
+            <span class="field-label">Fingers Detected (<span id="fingers-count">0</span>/5)</span>
+            <div class="fingers-row" id="fingers-row">
+              <span class="finger-pill" data-finger="thumb">Thumb</span>
+              <span class="finger-pill" data-finger="index">Index</span>
+              <span class="finger-pill" data-finger="middle">Middle</span>
+              <span class="finger-pill" data-finger="ring">Ring</span>
+              <span class="finger-pill" data-finger="pinky">Pinky</span>
+            </div>
+          </div>
+        </section>
+
+        <!-- Live Settings Panel -->
+        <section class="card settings-card">
+          <div class="card__header">
+            <h2 class="card__title">Tuning Settings</h2>
+            <button
+              id="settings-reset-btn"
+              class="btn btn--ghost btn--sm"
+              type="button"
+              data-target-name="Reset Settings"
+            >
+              Defaults
+            </button>
+          </div>
+
+          <div class="sliders-list">
+            <label class="slider-row">
+              <div class="slider-row__head">
+                <span>Active Region</span>
+                <output id="val-activeRegionMargin">70% (15% margin)</output>
+              </div>
+              <input
+                type="range"
+                id="slider-activeRegionMargin"
+                min="0"
+                max="0.35"
+                step="0.01"
+                value="0.15"
+              />
+            </label>
+
+            <label class="slider-row">
+              <div class="slider-row__head">
+                <span>Stillness (Min Cutoff)</span>
+                <output id="val-smoothMinCutoff">1.2 Hz</output>
+              </div>
+              <input
+                type="range"
+                id="slider-smoothMinCutoff"
+                min="0.2"
+                max="5.0"
+                step="0.1"
+                value="1.2"
+              />
+            </label>
+
+            <label class="slider-row">
+              <div class="slider-row__head">
+                <span>Fast Speed (Beta)</span>
+                <output id="val-smoothBeta">8.0</output>
+              </div>
+              <input
+                type="range"
+                id="slider-smoothBeta"
+                min="0"
+                max="25"
+                step="0.5"
+                value="8.0"
+              />
+            </label>
+
+            <label class="slider-row">
+              <div class="slider-row__head">
+                <span>Finger Margin</span>
+                <output id="val-fingerExtensionMargin">8%</output>
+              </div>
+              <input
+                type="range"
+                id="slider-fingerExtensionMargin"
+                min="0"
+                max="0.25"
+                step="0.01"
+                value="0.08"
+              />
+            </label>
+
+            <label class="slider-row">
+              <div class="slider-row__head">
+                <span>Confirm Frames</span>
+                <output id="val-gestureConfirmFrames">4 frames</output>
+              </div>
+              <input
+                type="range"
+                id="slider-gestureConfirmFrames"
+                min="1"
+                max="10"
+                step="1"
+                value="4"
+              />
+            </label>
+
+            <label class="slider-row">
+              <div class="slider-row__head">
+                <span>Click Cooldown</span>
+                <output id="val-clickCooldownMs">400 ms</output>
+              </div>
+              <input
+                type="range"
+                id="slider-clickCooldownMs"
+                min="100"
+                max="1200"
+                step="25"
+                value="400"
+              />
+            </label>
+          </div>
+        </section>
+
+        <!-- Event Log -->
+        <section class="card log-card">
+          <div class="card__header">
+            <h2 class="card__title">Event Log</h2>
+            <button
+              id="log-clear-btn"
+              class="btn btn--ghost btn--sm"
+              type="button"
+              data-target-name="Clear Event Log"
+            >
+              Clear
+            </button>
+          </div>
+          <ul id="event-log" class="event-log" aria-live="polite">
+            <li class="event-log__empty">No events yet. Start the camera to begin.</li>
+          </ul>
+        </section>
+      </aside>
+    </main>
+
+    <!-- Corner Mirrored Camera Preview -->
+    <div id="camera-dock" class="camera-dock" data-active="false">
+      <div class="camera-dock__header">
+        <span class="camera-dock__title">Camera Preview</span>
+        <button
+          id="camera-dock-collapse"
+          class="camera-dock__btn"
+          type="button"
+          title="Collapse or expand camera preview"
+          aria-expanded="true"
+        >
+          &minus;
+        </button>
+      </div>
+      <div class="camera-dock__stage">
+        <video id="webcam-video" autoplay playsinline muted></video>
+        <canvas id="landmark-canvas"></canvas>
+        <div id="camera-placeholder" class="camera-placeholder">
+          <span>Camera off</span>
+        </div>
+      </div>
+    </div>
+
+    <script type="module" src="./app.js"></script>
+  </body>
+</html>
+
