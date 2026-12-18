@@ -17,6 +17,13 @@ export const DEFAULT_CONFIG = Object.freeze({
   showDiagnostics: false,
   trackerHostMode: 'offscreen', // Always run tracker in offscreen document (never visible popup window)
   realInputPauseMs: 5000, // Pause virtual cursor for 5s on genuine mouse move or Esc
+  // Tab switching gestures (THUMB_LEFT / THUMB_RIGHT)
+  tabSwitchEnabled: true,
+  tabSwitchHoldDelayMs: 1000, // Hold ~1s before auto-repeat starts
+  tabSwitchRepeatMs: 800, // Repeat every ~0.8s while held
+  tabSwitchCooldownMs: 600, // Minimum cooldown between tab switches
+  tabSwitchSwapDirection: false, // Swap THUMB_LEFT / THUMB_RIGHT directions
+  tabSwitchDisabledInAnnotate: true, // Prevent accidental tab switch while annotating
 });
 
 export function createConfig(overrides = {}) {

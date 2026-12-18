@@ -100,6 +100,10 @@
             <span><strong>Thumb Down</strong> &rarr; Scroll Down</span>
           </div>
           <div class="gesture-chip">
+            <span class="gesture-chip__badge badge--thumb-tab">Thumb &larr;/&rarr;</span>
+            <span><strong>Thumb Left / Right</strong> &rarr; Prev / Next Tab</span>
+          </div>
+          <div class="gesture-chip">
             <span class="gesture-chip__badge badge--annotate">OK Sign 👌</span>
             <span><strong>Hold 0.8s</strong> &rarr; Annotate / Tool: Circle</span>
           </div>
@@ -109,7 +113,7 @@
           </div>
           <div class="gesture-chip">
             <span class="gesture-chip__badge badge--idle">Other</span>
-            <span><strong>Fist / Side Thumb / Palm</strong> &rarr; Idle</span>
+            <span><strong>Fist / Palm / Diagonal Thumb</strong> &rarr; Idle</span>
           </div>
         </div>
 
@@ -767,6 +771,56 @@
                 max="2400"
                 step="50"
                 value="1100"
+              />
+            </label>
+
+            <hr class="settings-divider" />
+            <div class="settings-subhead">
+              <span>Tab Switching (Thumb &larr;/&rarr;)</span>
+              <label class="toggle">
+                <input type="checkbox" id="toggle-tabSwitchEnabled" checked />
+                <span>On</span>
+              </label>
+            </div>
+
+            <div class="layers-toggles">
+              <label class="layer-chip">
+                <input type="checkbox" id="toggle-tabSwitchSwapDirection" />
+                <span>Swap Dir</span>
+              </label>
+              <label class="layer-chip">
+                <input type="checkbox" id="toggle-tabSwitchDisabledInAnnotate" checked />
+                <span>Off in Annotate</span>
+              </label>
+            </div>
+
+            <label class="slider-row">
+              <div class="slider-row__head">
+                <span>Tab Repeat Delay</span>
+                <output id="val-tabSwitchRepeatMs">800 ms</output>
+              </div>
+              <input
+                type="range"
+                id="slider-tabSwitchRepeatMs"
+                min="400"
+                max="2000"
+                step="100"
+                value="800"
+              />
+            </label>
+
+            <label class="slider-row">
+              <div class="slider-row__head">
+                <span>Tab Switch Cooldown</span>
+                <output id="val-tabSwitchCooldownMs">600 ms</output>
+              </div>
+              <input
+                type="range"
+                id="slider-tabSwitchCooldownMs"
+                min="300"
+                max="1500"
+                step="50"
+                value="600"
               />
             </label>
 

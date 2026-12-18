@@ -181,6 +181,36 @@
 
       <hr class="divider" />
       <div class="setting-row">
+        <strong>Tab Switching (Thumb &larr;/&rarr;)</strong>
+        <label class="mini-switch">
+          <input type="checkbox" id="toggle-tabSwitchEnabled" checked />
+          <span class="mini-switch__track"><span class="mini-switch__thumb"></span></span>
+        </label>
+      </div>
+
+      <div class="layers-row" id="tab-switch-options">
+        <label class="chip"><input type="checkbox" id="toggle-tabSwitchSwapDirection" />Swap Dir</label>
+        <label class="chip"><input type="checkbox" id="toggle-tabSwitchDisabledInAnnotate" checked />Off in Draw</label>
+      </div>
+
+      <label class="slider-row">
+        <div class="slider-row__head">
+          <span>Tab Repeat Delay</span>
+          <output id="val-tabSwitchRepeatMs">800 ms</output>
+        </div>
+        <input type="range" id="slider-tabSwitchRepeatMs" min="400" max="2000" step="100" value="800" />
+      </label>
+
+      <label class="slider-row">
+        <div class="slider-row__head">
+          <span>Tab Switch Cooldown</span>
+          <output id="val-tabSwitchCooldownMs">600 ms</output>
+        </div>
+        <input type="range" id="slider-tabSwitchCooldownMs" min="300" max="1500" step="50" value="600" />
+      </label>
+
+      <hr class="divider" />
+      <div class="setting-row">
         <span>Pen Colour</span>
         <div class="swatches">
           <button type="button" class="swatch swatch--crimson is-selected" data-pen-color="#ef4444" title="Crimson"></button>

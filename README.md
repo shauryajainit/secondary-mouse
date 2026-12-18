@@ -71,10 +71,12 @@ Finger extension is rotation-invariant (`distance(wrist, tip) > distance(wrist, 
 | 2 fingers (Index + Middle) | `CLICK` | Freezes at last `POINT` position and left-clicks once (400 ms cooldown) | Suspended (won't click page targets) |
 | Index + Pinky (Middle & Ring curled; thumb tucked or out) | `RIGHT_CLICK` | Freezes at last `POINT` position, dispatches button-2 down/up + `contextmenu` (500 ms cooldown). Opens custom Shadow DOM menu if the page does not call `preventDefault()` | Suspended |
 | 3 fingers (Index + Middle + Ring) | `HOLD` | Freezes to press down, then follows hand to drag until release | Draws smooth freehand Pen stroke, or drags Circle radius from start centre |
-| Thumb clearly UP (other 4 curled) | `THUMB_UP` | Freezes cursor, shows `▲`, scrolls UP continuously (ramped) | Still scrolls UP |
-| Thumb clearly DOWN (other 4 curled) | `THUMB_DOWN` | Freezes cursor, shows `▼`, scrolls DOWN continuously (ramped) | Still scrolls DOWN |
+| Thumb clearly UP (≤40° from vertical, other 4 curled) | `THUMB_UP` | Freezes cursor, shows `▲`, scrolls UP continuously (ramped) | Still scrolls UP |
+| Thumb clearly DOWN (≤40° from vertical, other 4 curled) | `THUMB_DOWN` | Freezes cursor, shows `▼`, scrolls DOWN continuously (ramped) | Still scrolls DOWN |
+| Thumb clearly RIGHT (≤30° from horizontal in mirrored view, 5-frame debounce) | `THUMB_RIGHT` | Freezes cursor, shows `→`, switches to **Next Tab** (wraps around; hold ~1 s to auto-repeat) | Disabled by default (configurable) |
+| Thumb clearly LEFT (≤30° from horizontal in mirrored view, 5-frame debounce) | `THUMB_LEFT` | Freezes cursor, shows `←`, switches to **Previous Tab** (wraps around; hold ~1 s to auto-repeat) | Disabled by default (configurable) |
 | OK sign 👌 (thumb+index pinch, middle+ring+pinky up) | `OK_SIGN` | Hold ~0.8 s (either hand) to enter Annotation Mode | Parked |
-| Open palm / Fist / Sideways thumb | `OPEN_PALM` / `FIST` / `IDLE` | Cursor parked | Cursor parked |
+| Open palm / Fist / Diagonal thumb (30°–50° dead zone) | `OPEN_PALM` / `FIST` / `IDLE` | Cursor parked | Cursor parked |
 
 ### Tool Hand (Annotation Mode Commands)
 | Hand Pose | Gesture | Action |
@@ -107,3 +109,11 @@ Finger extension is rotation-invariant (`distance(wrist, tip) > distance(wrist, 
 - [ ] **Right Click on a Page With Its Own Context Menu**: Test on `demo/index.html` (**App-Handled Context Menu** pad) or a web app like Figma/Notion → verify `RIGHT_CLICK` opens the app's own custom menu and Air Mouse's fallback menu does NOT appear on top of it.
 - [ ] **Google Docs**: Open a Google Doc → test `POINT`, `CLICK` toolbar buttons, `THUMB_UP` / `THUMB_DOWN` scrolling, `RIGHT_CLICK` (Docs handles `contextmenu` itself), and Annotation Mode drawing (`OK_SIGN` 0.8s → `HOLD` freehand & circles → `FIST` undo → `OPEN_PALM` exit).
 - [ ] **Tab Switching While Camera Runs**: Turn Air Mouse ON on Tab A → switch to Tab B (`https://...`) → verify the cursor disappears from Tab A and tracks smoothly on Tab B without restarting the camera. Switch to `chrome://extensions` or Chrome Web Store → verify it fails quietly with no console errors, then resumes when returning to a normal webpage.
+- [ ] **Tab Switching Gestures (`THUMB_RIGHT` / `THUMB_LEFT`)**:
+  - Open **3+ tabs** in the current Chrome window (including at least one `chrome://` tab, e.g. `chrome://extensions`).
+  - Point your thumb sideways to your **right** (`THUMB_RIGHT`, index/middle/ring/pinky curled) → verify it switches to the **next tab**, cancels any active hold, shows the `→ Next tab: <title>` Shadow DOM toast on normal pages, and displays the virtual cursor immediately at the same relative position without needing a `POINT` gesture first.
+  - Point your thumb sideways to your **left** (`THUMB_LEFT`) → verify it switches to the **previous tab** and shows `← Prev tab: <title>`.
+  - Keep switching past the last and first tabs → verify it **wraps around** cleanly at both ends within the current window only, and switches cleanly into and back out of `chrome://` tabs (with no toast/overlay error on `chrome://`).
+  - **Hold to repeat**: hold `THUMB_RIGHT` (or `THUMB_LEFT`) for ~1 s → verify it fires once immediately on entry, then auto-repeats at ~0.8 s intervals (and obeys your configured Repeat Delay, Cooldown, and Swap Direction settings).
+  - **No false triggers during scroll**: perform `THUMB_UP` and `THUMB_DOWN` scrolling and tilt slightly → verify the 30°–50° diagonal dead zone returns `IDLE` and never accidentally switches tabs.
+  - **Disabled in Annotation Mode**: enter Annotation Mode (`OK_SIGN` 0.8 s) and perform `THUMB_LEFT` / `THUMB_RIGHT` → verify nothing switches while annotating (until you uncheck **Off in Draw** in settings).

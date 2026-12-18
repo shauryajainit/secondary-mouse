@@ -10,7 +10,9 @@
     THUMB_DOWN: "THUMB_DOWN",
     OK_SIGN: "OK_SIGN",
     OPEN_PALM: "OPEN_PALM",
-    FIST: "FIST"
+    FIST: "FIST",
+    THUMB_LEFT: "THUMB_LEFT",
+    THUMB_RIGHT: "THUMB_RIGHT"
   });
   var GESTURE_LIST = Object.freeze([
     GESTURES.IDLE,
@@ -22,7 +24,9 @@
     GESTURES.THUMB_DOWN,
     GESTURES.OK_SIGN,
     GESTURES.OPEN_PALM,
-    GESTURES.FIST
+    GESTURES.FIST,
+    GESTURES.THUMB_LEFT,
+    GESTURES.THUMB_RIGHT
   ]);
   var GESTURE_TO_ID = Object.freeze(
     Object.fromEntries(GESTURE_LIST.map((name, idx) => [name, idx]))
@@ -58,10 +62,18 @@
     fingerExtensionMargin: 0.08,
     // Consecutive frames of the same raw gesture before switching committed state
     gestureConfirmFrames: 4,
+    // Stricter debounce (frames) before entering THUMB_LEFT / THUMB_RIGHT tab switching
+    tabSwitchConfirmFrames: 5,
     // Faster exit debounce (frames) when leaving THUMB_UP / THUMB_DOWN scroll
     scrollExitFrames: 2,
     // Minimum vertical offset (as fraction of palm size) for THUMB_UP / THUMB_DOWN
     thumbVerticalMargin: 0.25,
+    // Minimum thumb MCP->TIP vector length (fraction of palm size) so half-curled thumbs don't trigger
+    thumbMinVectorRatio: 0.42,
+    // Max angle from horizontal (degrees) for THUMB_LEFT / THUMB_RIGHT (~30 deg)
+    thumbSidewaysMaxAngleDeg: 30,
+    // Max angle from vertical (degrees) for THUMB_UP / THUMB_DOWN (~40 deg; 30-50 deg is IDLE dead zone)
+    thumbVerticalMaxAngleDeg: 40,
     // Minimum distance from thumb tip to index MCP (as fraction of palm size) to reject tucked fist
     thumbTuckMinRatio: 0.45,
     // Max distance between thumb tip and index tip (normalized by wrist-to-middle-MCP) for OK_SIGN
@@ -69,6 +81,9 @@
   });
   function isScrollGesture(gesture) {
     return gesture === GESTURES.THUMB_UP || gesture === GESTURES.THUMB_DOWN;
+  }
+  function isTabSwitchGesture(gesture) {
+    return gesture === GESTURES.THUMB_LEFT || gesture === GESTURES.THUMB_RIGHT;
   }
 
   // extension/shared/aimAssist.js
@@ -963,7 +978,9 @@
       transition: opacity 120ms ease, transform 120ms ease;
     }
     .air-mouse-cursor[data-state="THUMB_UP"] .air-mouse-cursor__scroll-badge,
-    .air-mouse-cursor[data-state="THUMB_DOWN"] .air-mouse-cursor__scroll-badge {
+    .air-mouse-cursor[data-state="THUMB_DOWN"] .air-mouse-cursor__scroll-badge,
+    .air-mouse-cursor[data-state="THUMB_LEFT"] .air-mouse-cursor__scroll-badge,
+    .air-mouse-cursor[data-state="THUMB_RIGHT"] .air-mouse-cursor__scroll-badge {
       opacity: 1;
       transform: scale(1);
     }
@@ -976,6 +993,12 @@
       border-color: #a78bfa;
       color: #ddd6fe;
       animation: air-mouse-bob-down 650ms ease-in-out infinite alternate;
+    }
+    .air-mouse-cursor[data-state="THUMB_LEFT"] .air-mouse-cursor__scroll-badge,
+    .air-mouse-cursor[data-state="THUMB_RIGHT"] .air-mouse-cursor__scroll-badge {
+      border-color: #2dd4bf;
+      color: #99f6e4;
+      box-shadow: 0 4px 14px rgba(45, 212, 191, 0.45);
     }
     @keyframes air-mouse-bob-up {
       from { transform: translateY(2px) scale(1); }
@@ -1053,6 +1076,17 @@
     }
     .air-mouse-cursor[data-state="THUMB_DOWN"] .air-mouse-cursor__ring {
       border-color: rgba(167, 139, 250, 0.75);
+      transform: scale(1.08);
+    }
+    .air-mouse-cursor[data-state="THUMB_LEFT"] .air-mouse-cursor__dot,
+    .air-mouse-cursor[data-state="THUMB_RIGHT"] .air-mouse-cursor__dot {
+      background: #2dd4bf;
+      transform: scale(0.92);
+      box-shadow: 0 0 0 3px rgba(45, 212, 191, 0.3), 0 0 14px rgba(45, 212, 191, 0.8);
+    }
+    .air-mouse-cursor[data-state="THUMB_LEFT"] .air-mouse-cursor__ring,
+    .air-mouse-cursor[data-state="THUMB_RIGHT"] .air-mouse-cursor__ring {
+      border-color: rgba(45, 212, 191, 0.75);
       transform: scale(1.08);
     }
     .air-mouse-cursor[data-state="IDLE"] .air-mouse-cursor__dot,
@@ -1291,6 +1325,7 @@
       this.root = options.root || null;
       this.onOpenLink = options.onOpenLink || null;
       this.onPaint = typeof options.onPaint === "function" ? options.onPaint : null;
+      this.onTabSwitch = typeof options.onTabSwitch === "function" ? options.onTabSwitch : null;
       this.dispatcher = options.dispatcher || new SyntheticInputDispatcher({
         onUntrustedBlocked: (msg) => this.showToast(msg, "warn")
       });
@@ -1332,6 +1367,10 @@
       this.scrollTotalPx = 0;
       this.scrollLastLogTime = -Infinity;
       this.scrollTargetLabel = "window";
+      this._tabGestureDir = null;
+      this._tabGestureEnteredAt = 0;
+      this._tabGestureLastFireAt = -Infinity;
+      this._tabGestureRepeating = false;
       this.ctxMenuOpen = false;
       this.ctxMenuEl = null;
       this.toastEl = null;
@@ -1630,6 +1669,11 @@
       if (this.scrollDirection && !isScrollGesture(gesture)) {
         this._stopScroll();
       }
+      if (!isTabSwitchGesture(gesture)) {
+        this._tabGestureDir = null;
+        this._tabGestureEnteredAt = 0;
+        this._tabGestureRepeating = false;
+      }
       this.state = gesture;
       if (gesture === GESTURES.POINT) {
         if (rawGesture === GESTURES.POINT) {
@@ -1814,8 +1858,78 @@
         this._renderCursor(true, false);
         return;
       }
+      if (isTabSwitchGesture(gesture)) {
+        this.closeContextMenu();
+        this.normX = this.lastPointNorm.x;
+        this.normY = this.lastPointNorm.y;
+        this.assistActive = false;
+        this.aimAssist.clearVisualHighlight();
+        this._renderCursor(true, false);
+        if (this.onTabSwitch) {
+          const enabled = this.config.tabSwitchEnabled !== false;
+          const disabledInAnn = this.config.tabSwitchDisabledInAnnotate !== false;
+          if (enabled && !(this.annotationActive && disabledInAnn)) {
+            const baseDir = gesture === GESTURES.THUMB_RIGHT ? "next" : "prev";
+            const effectiveDir = this.config.tabSwitchSwapDirection ? baseDir === "next" ? "prev" : "next" : baseDir;
+            const holdDelayMs = Math.max(200, Number(this.config.tabSwitchHoldDelayMs) || 1e3);
+            const repeatMs = Math.max(200, Number(this.config.tabSwitchRepeatMs) || 800);
+            const cooldownMs = Math.max(100, Number(this.config.tabSwitchCooldownMs) || 600);
+            let shouldFire = false;
+            let isRepeat = false;
+            if (this._tabGestureDir !== gesture) {
+              this._tabGestureDir = gesture;
+              this._tabGestureEnteredAt = timestampMs;
+              this._tabGestureRepeating = false;
+              if (timestampMs - this._tabGestureLastFireAt >= cooldownMs) {
+                shouldFire = true;
+              }
+            } else if (!this._tabGestureRepeating) {
+              if (timestampMs - this._tabGestureEnteredAt >= holdDelayMs && timestampMs - this._tabGestureLastFireAt >= cooldownMs) {
+                this._tabGestureRepeating = true;
+                shouldFire = true;
+                isRepeat = true;
+              }
+            } else if (timestampMs - this._tabGestureLastFireAt >= Math.max(cooldownMs, repeatMs)) {
+              shouldFire = true;
+              isRepeat = true;
+            }
+            if (shouldFire) {
+              this._tabGestureLastFireAt = timestampMs;
+              this.onTabSwitch({ direction: effectiveDir, gesture, repeat: isRepeat });
+            }
+          }
+        }
+        return;
+      }
       this.assistActive = false;
       this.aimAssist.clearVisualHighlight();
+      this._renderCursor(true, false);
+    }
+    /**
+     * Immediately position and display the virtual cursor on a newly activated tab
+     * at the exact same relative position without requiring a POINT gesture first.
+     */
+    setPositionFromHandoff(normX, normY, gesture = GESTURES.IDLE, timestampMs = performance.now()) {
+      const nx = safeNorm(normX, 0.5);
+      const ny = safeNorm(normY, 0.5);
+      this.normX = nx;
+      this.normY = ny;
+      this.rawNormX = nx;
+      this.rawNormY = ny;
+      this.lastPointNorm = { x: nx, y: ny };
+      this.handPresent = true;
+      this.lastHandSeenTime = timestampMs;
+      this.state = gesture || GESTURES.IDLE;
+      this.assistActive = false;
+      this.lastLockedTarget = null;
+      this.filterX.reset(nx, timestampMs);
+      this.filterY.reset(ny, timestampMs);
+      const vw = Math.max(1, window.innerWidth || 1);
+      const vh = Math.max(1, window.innerHeight || 1);
+      this.prevRawPx = nx * vw;
+      this.prevRawPy = ny * vh;
+      this.prevRawTimeMs = timestampMs;
+      this.aimAssist.reset(this.prevRawPx, this.prevRawPy);
       this._renderCursor(true, false);
     }
     updateNoHand(timestampMs) {
@@ -1894,7 +2008,8 @@
       }
       this._renderAnnotationVisuals();
       if (this.scrollBadgeEl) {
-        const badge = this.state === GESTURES.THUMB_UP ? "\u25B2" : this.state === GESTURES.THUMB_DOWN ? "\u25BC" : "";
+        const swapDir = Boolean(this.config.tabSwitchSwapDirection);
+        const badge = this.state === GESTURES.THUMB_UP ? "\u25B2" : this.state === GESTURES.THUMB_DOWN ? "\u25BC" : this.state === GESTURES.THUMB_RIGHT ? swapDir ? "\u2190" : "\u2192" : this.state === GESTURES.THUMB_LEFT ? swapDir ? "\u2192" : "\u2190" : "";
         if (this._lastRenderedScrollBadge !== badge) {
           this._lastRenderedScrollBadge = badge;
           this.scrollBadgeEl.textContent = badge;
@@ -2460,6 +2575,15 @@
         this.enter(source);
       }
     }
+    cancelActiveDrawing() {
+      if (!this.activeDrawing) return false;
+      this.activeDrawing = null;
+      this.liveRadiusPx = 0;
+      this._smoothPenX = null;
+      this._smoothPenY = null;
+      this.render();
+      return true;
+    }
     undo(source = "gesture") {
       if (this.activeDrawing) {
         this.activeDrawing = null;
@@ -2803,8 +2927,20 @@
     showDiagnostics: false,
     trackerHostMode: "offscreen",
     // Always run tracker in offscreen document (never visible popup window)
-    realInputPauseMs: 5e3
+    realInputPauseMs: 5e3,
     // Pause virtual cursor for 5s on genuine mouse move or Esc
+    // Tab switching gestures (THUMB_LEFT / THUMB_RIGHT)
+    tabSwitchEnabled: true,
+    tabSwitchHoldDelayMs: 1e3,
+    // Hold ~1s before auto-repeat starts
+    tabSwitchRepeatMs: 800,
+    // Repeat every ~0.8s while held
+    tabSwitchCooldownMs: 600,
+    // Minimum cooldown between tab switches
+    tabSwitchSwapDirection: false,
+    // Swap THUMB_LEFT / THUMB_RIGHT directions
+    tabSwitchDisabledInAnnotate: true
+    // Prevent accidental tab switch while annotating
   });
 
   // extension/content/content.js
@@ -2832,6 +2968,10 @@
       countSpan.textContent = `${st.count} ${st.count === 1 ? "item" : "items"}`;
       chipAnnotateBtn.textContent = st.active ? "Annotate: ON" : "Annotate: OFF";
       chipHudBtn.textContent = config.showDiagnostics ? "Latency HUD: ON" : "Latency HUD: OFF";
+    }, reportPausedState = function(paused) {
+      if (paused === lastReportedPaused) return;
+      lastReportedPaused = paused;
+      postToSW({ type: "CONTENT_PAUSED", paused });
     }, triggerRealInputPause = function(reason, nowMs = performance.now()) {
       const durationMs = Math.max(1e3, Number(config.realInputPauseMs) || 5e3);
       pausedUntilMs = nowMs + durationMs;
@@ -2842,6 +2982,7 @@
       return manualPaused || nowMs < pausedUntilMs;
     }, updatePauseUI = function(nowMs) {
       const paused = isInputPaused(nowMs);
+      reportPausedState(paused);
       chipToggleBtn.dataset.paused = paused ? "true" : "false";
       chipPauseBtn.textContent = paused ? "Resume Cursor" : "Pause Cursor";
       if (!paused) {
@@ -2882,11 +3023,13 @@
       pausePill.hidden = true;
       manualPaused = false;
       pausedUntilMs = 0;
+      reportPausedState(false);
       lastFrameRxMs = 0;
       rxMsgsPerSec = 0;
       renderFps = 0;
       trackerFps = 0;
       pendingPaintFrame = null;
+      annotator.cancelActiveDrawing();
       cursor.hide();
       updateDebugChip(performance.now());
     }, handleCompactFrame = function(msg) {
@@ -2994,6 +3137,21 @@
       if (message.type === "AIR_MOUSE_TOAST" && message.message) {
         ensureHostAttached();
         cursor.showToast(message.message, message.kind || "info");
+        return;
+      }
+      if (message.type === "AIR_MOUSE_HANDOFF") {
+        ensureHostAttached();
+        const nowMs = performance.now();
+        extensionActive = true;
+        lastFrameRxMs = nowMs;
+        chipWrap.hidden = false;
+        if (!isInputPaused(nowMs)) {
+          cursor.setPositionFromHandoff(message.x, message.y, message.gesture, nowMs);
+        }
+        updatePauseUI(nowMs);
+        if (message.toast) {
+          cursor.showToast(message.toast, "info");
+        }
       }
     }, connectContentPort = function() {
       if (contentPort) return;
@@ -3435,6 +3593,7 @@
     let pausedUntilMs = 0;
     let manualPaused = false;
     let pauseReason = "";
+    let lastReportedPaused = false;
     let lastRealMoveX = null;
     let lastRealMoveY = null;
     chipToggleBtn.addEventListener("click", () => {

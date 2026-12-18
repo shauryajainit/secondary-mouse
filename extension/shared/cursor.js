@@ -9,7 +9,7 @@
  * `inputDispatcher` so a future chrome.debugger dispatcher can be swapped in cleanly.
  */
 
-import { GESTURES, isScrollGesture } from './gestures.js';
+import { GESTURES, isScrollGesture, isTabSwitchGesture } from './gestures.js';
 import { AimAssist, DEFAULT_AIM_ASSIST_CONFIG } from './aimAssist.js';
 import {
   SyntheticInputDispatcher,
@@ -227,7 +227,9 @@ function buildCursorCss() {
       transition: opacity 120ms ease, transform 120ms ease;
     }
     .air-mouse-cursor[data-state="THUMB_UP"] .air-mouse-cursor__scroll-badge,
-    .air-mouse-cursor[data-state="THUMB_DOWN"] .air-mouse-cursor__scroll-badge {
+    .air-mouse-cursor[data-state="THUMB_DOWN"] .air-mouse-cursor__scroll-badge,
+    .air-mouse-cursor[data-state="THUMB_LEFT"] .air-mouse-cursor__scroll-badge,
+    .air-mouse-cursor[data-state="THUMB_RIGHT"] .air-mouse-cursor__scroll-badge {
       opacity: 1;
       transform: scale(1);
     }
@@ -240,6 +242,12 @@ function buildCursorCss() {
       border-color: #a78bfa;
       color: #ddd6fe;
       animation: air-mouse-bob-down 650ms ease-in-out infinite alternate;
+    }
+    .air-mouse-cursor[data-state="THUMB_LEFT"] .air-mouse-cursor__scroll-badge,
+    .air-mouse-cursor[data-state="THUMB_RIGHT"] .air-mouse-cursor__scroll-badge {
+      border-color: #2dd4bf;
+      color: #99f6e4;
+      box-shadow: 0 4px 14px rgba(45, 212, 191, 0.45);
     }
     @keyframes air-mouse-bob-up {
       from { transform: translateY(2px) scale(1); }
@@ -317,6 +325,17 @@ function buildCursorCss() {
     }
     .air-mouse-cursor[data-state="THUMB_DOWN"] .air-mouse-cursor__ring {
       border-color: rgba(167, 139, 250, 0.75);
+      transform: scale(1.08);
+    }
+    .air-mouse-cursor[data-state="THUMB_LEFT"] .air-mouse-cursor__dot,
+    .air-mouse-cursor[data-state="THUMB_RIGHT"] .air-mouse-cursor__dot {
+      background: #2dd4bf;
+      transform: scale(0.92);
+      box-shadow: 0 0 0 3px rgba(45, 212, 191, 0.3), 0 0 14px rgba(45, 212, 191, 0.8);
+    }
+    .air-mouse-cursor[data-state="THUMB_LEFT"] .air-mouse-cursor__ring,
+    .air-mouse-cursor[data-state="THUMB_RIGHT"] .air-mouse-cursor__ring {
+      border-color: rgba(45, 212, 191, 0.75);
       transform: scale(1.08);
     }
     .air-mouse-cursor[data-state="IDLE"] .air-mouse-cursor__dot,
@@ -564,6 +583,7 @@ export class VirtualCursor {
     this.root = options.root || null;
     this.onOpenLink = options.onOpenLink || null;
     this.onPaint = typeof options.onPaint === 'function' ? options.onPaint : null;
+    this.onTabSwitch = typeof options.onTabSwitch === 'function' ? options.onTabSwitch : null;
 
     this.dispatcher =
       options.dispatcher ||
@@ -615,6 +635,12 @@ export class VirtualCursor {
     this.scrollTotalPx = 0;
     this.scrollLastLogTime = -Infinity;
     this.scrollTargetLabel = 'window';
+
+    // Tab switch gesture state (used when onTabSwitch callback is provided, e.g. demo page)
+    this._tabGestureDir = null;
+    this._tabGestureEnteredAt = 0;
+    this._tabGestureLastFireAt = -Infinity;
+    this._tabGestureRepeating = false;
 
     this.ctxMenuOpen = false;
     this.ctxMenuEl = null;
@@ -974,6 +1000,12 @@ export class VirtualCursor {
       this._stopScroll();
     }
 
+    if (!isTabSwitchGesture(gesture)) {
+      this._tabGestureDir = null;
+      this._tabGestureEnteredAt = 0;
+      this._tabGestureRepeating = false;
+    }
+
     this.state = gesture;
 
     if (gesture === GESTURES.POINT) {
@@ -1184,9 +1216,95 @@ export class VirtualCursor {
       return;
     }
 
+    if (isTabSwitchGesture(gesture)) {
+      this.closeContextMenu();
+      // Freeze cursor at last POINT position while switching tabs
+      this.normX = this.lastPointNorm.x;
+      this.normY = this.lastPointNorm.y;
+      this.assistActive = false;
+      this.aimAssist.clearVisualHighlight();
+      this._renderCursor(true, false);
+
+      // Local callback handling (standalone demo); in Chrome extension the service worker
+      // drives tab switching directly so it also works on chrome:// tabs.
+      if (this.onTabSwitch) {
+        const enabled = this.config.tabSwitchEnabled !== false;
+        const disabledInAnn = this.config.tabSwitchDisabledInAnnotate !== false;
+        if (enabled && !(this.annotationActive && disabledInAnn)) {
+          const baseDir = gesture === GESTURES.THUMB_RIGHT ? 'next' : 'prev';
+          const effectiveDir = this.config.tabSwitchSwapDirection
+            ? baseDir === 'next'
+              ? 'prev'
+              : 'next'
+            : baseDir;
+          const holdDelayMs = Math.max(200, Number(this.config.tabSwitchHoldDelayMs) || 1000);
+          const repeatMs = Math.max(200, Number(this.config.tabSwitchRepeatMs) || 800);
+          const cooldownMs = Math.max(100, Number(this.config.tabSwitchCooldownMs) || 600);
+
+          let shouldFire = false;
+          let isRepeat = false;
+
+          if (this._tabGestureDir !== gesture) {
+            this._tabGestureDir = gesture;
+            this._tabGestureEnteredAt = timestampMs;
+            this._tabGestureRepeating = false;
+            if (timestampMs - this._tabGestureLastFireAt >= cooldownMs) {
+              shouldFire = true;
+            }
+          } else if (!this._tabGestureRepeating) {
+            if (
+              timestampMs - this._tabGestureEnteredAt >= holdDelayMs &&
+              timestampMs - this._tabGestureLastFireAt >= cooldownMs
+            ) {
+              this._tabGestureRepeating = true;
+              shouldFire = true;
+              isRepeat = true;
+            }
+          } else if (timestampMs - this._tabGestureLastFireAt >= Math.max(cooldownMs, repeatMs)) {
+            shouldFire = true;
+            isRepeat = true;
+          }
+
+          if (shouldFire) {
+            this._tabGestureLastFireAt = timestampMs;
+            this.onTabSwitch({ direction: effectiveDir, gesture, repeat: isRepeat });
+          }
+        }
+      }
+      return;
+    }
+
     // IDLE / OPEN_PALM / FIST / OK_SIGN
     this.assistActive = false;
     this.aimAssist.clearVisualHighlight();
+    this._renderCursor(true, false);
+  }
+
+  /**
+   * Immediately position and display the virtual cursor on a newly activated tab
+   * at the exact same relative position without requiring a POINT gesture first.
+   */
+  setPositionFromHandoff(normX, normY, gesture = GESTURES.IDLE, timestampMs = performance.now()) {
+    const nx = safeNorm(normX, 0.5);
+    const ny = safeNorm(normY, 0.5);
+    this.normX = nx;
+    this.normY = ny;
+    this.rawNormX = nx;
+    this.rawNormY = ny;
+    this.lastPointNorm = { x: nx, y: ny };
+    this.handPresent = true;
+    this.lastHandSeenTime = timestampMs;
+    this.state = gesture || GESTURES.IDLE;
+    this.assistActive = false;
+    this.lastLockedTarget = null;
+    this.filterX.reset(nx, timestampMs);
+    this.filterY.reset(ny, timestampMs);
+    const vw = Math.max(1, window.innerWidth || 1);
+    const vh = Math.max(1, window.innerHeight || 1);
+    this.prevRawPx = nx * vw;
+    this.prevRawPy = ny * vh;
+    this.prevRawTimeMs = timestampMs;
+    this.aimAssist.reset(this.prevRawPx, this.prevRawPy);
     this._renderCursor(true, false);
   }
 
@@ -1280,12 +1398,21 @@ export class VirtualCursor {
     this._renderAnnotationVisuals();
 
     if (this.scrollBadgeEl) {
+      const swapDir = Boolean(this.config.tabSwitchSwapDirection);
       const badge =
         this.state === GESTURES.THUMB_UP
           ? '▲'
           : this.state === GESTURES.THUMB_DOWN
             ? '▼'
-            : '';
+            : this.state === GESTURES.THUMB_RIGHT
+              ? swapDir
+                ? '←'
+                : '→'
+              : this.state === GESTURES.THUMB_LEFT
+                ? swapDir
+                  ? '→'
+                  : '←'
+                : '';
       if (this._lastRenderedScrollBadge !== badge) {
         this._lastRenderedScrollBadge = badge;
         this.scrollBadgeEl.textContent = badge;

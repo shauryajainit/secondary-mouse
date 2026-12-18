@@ -432,6 +432,10 @@ h1 {
   gap: 5px;
 }
 
+#tab-switch-options {
+  grid-template-columns: repeat(2, 1fr);
+}
+
 .layers-row.is-disabled { opacity: 0.45; }
 
 .chip {

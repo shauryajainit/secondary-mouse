@@ -16,6 +16,7 @@
 
 import { DEFAULT_CONFIG } from '../shared/config.js';
 import { clampActiveRegionMargin } from '../shared/cursor.js';
+import { GESTURES, idToGesture, isTabSwitchGesture } from '../shared/gestures.js';
 
 const OFFSCREEN_URL = 'offscreen/offscreen.html';
 const SETUP_URL = 'setup/setup.html';
@@ -33,8 +34,28 @@ let lastBadgeKey = null;
 const lastInjectAttemptByTab = new Map();
 const contentPortsByTab = new Map();
 const annotationActiveByTab = new Map();
+const pausedByTab = new Map();
 const toolbarPopupPorts = new Set();
 const sidepanelPorts = new Set();
+
+// Tab switching gesture state machine & cursor handoff cache
+let cachedTabConfig = {
+  tabSwitchEnabled: DEFAULT_CONFIG.tabSwitchEnabled,
+  tabSwitchHoldDelayMs: DEFAULT_CONFIG.tabSwitchHoldDelayMs,
+  tabSwitchRepeatMs: DEFAULT_CONFIG.tabSwitchRepeatMs,
+  tabSwitchCooldownMs: DEFAULT_CONFIG.tabSwitchCooldownMs,
+  tabSwitchSwapDirection: DEFAULT_CONFIG.tabSwitchSwapDirection,
+  tabSwitchDisabledInAnnotate: DEFAULT_CONFIG.tabSwitchDisabledInAnnotate,
+};
+let tabGestureActive = null; // 'THUMB_LEFT' | 'THUMB_RIGHT' | null
+let tabGestureEnteredAtMs = 0;
+let tabGestureLastSwitchAtMs = 0;
+let tabGestureRepeating = false;
+let tabSwitchInFlight = false;
+let lastKnownNormX = 0.5;
+let lastKnownNormY = 0.5;
+let lastKnownGesture = GESTURES.IDLE;
+let pendingTabHandoff = null; // { tabId, x, y, gesture, toast, createdAt }
 
 // Per-second SW hop counters & latency telemetry
 let swRxWindow = 0;
@@ -100,11 +121,23 @@ function getSwStats() {
   };
 }
 
+function syncCachedTabConfig(settings) {
+  cachedTabConfig = {
+    tabSwitchEnabled: settings.tabSwitchEnabled !== false,
+    tabSwitchHoldDelayMs: Math.max(200, Number(settings.tabSwitchHoldDelayMs) || 1000),
+    tabSwitchRepeatMs: Math.max(200, Number(settings.tabSwitchRepeatMs) || 800),
+    tabSwitchCooldownMs: Math.max(100, Number(settings.tabSwitchCooldownMs) || 600),
+    tabSwitchSwapDirection: Boolean(settings.tabSwitchSwapDirection),
+    tabSwitchDisabledInAnnotate: settings.tabSwitchDisabledInAnnotate !== false,
+  };
+}
+
 async function getSettings() {
   const stored = await chrome.storage.sync.get('settings');
   const merged = { ...DEFAULT_CONFIG, ...(stored.settings || {}) };
   merged.activeRegionMargin = clampActiveRegionMargin(merged.activeRegionMargin);
   cachedShowDiagnostics = Boolean(merged.showDiagnostics);
+  syncCachedTabConfig(merged);
   return merged;
 }
 
@@ -398,6 +431,166 @@ function setupContextMenus() {
   }
 }
 
+function resetTabGestureState() {
+  tabGestureActive = null;
+  tabGestureEnteredAtMs = 0;
+  tabGestureRepeating = false;
+}
+
+function formatTabToast(direction, title) {
+  const arrow = direction === 'next' ? '→' : '←';
+  const label = direction === 'next' ? 'Next tab' : 'Prev tab';
+  const clean = String(title || '').trim();
+  if (!clean) return `${arrow} ${label}`;
+  const shortTitle = clean.length > 38 ? `${clean.slice(0, 37)}…` : clean;
+  return `${arrow} ${label}: ${shortTitle}`;
+}
+
+function deliverHandoffToPort(tabId, port, handoff) {
+  if (!port || !handoff) return false;
+  try {
+    port.postMessage({
+      type: 'AIR_MOUSE_HANDOFF',
+      x: handoff.x,
+      y: handoff.y,
+      gesture: handoff.gesture,
+      toast: handoff.toast || null,
+    });
+    if (pendingTabHandoff && pendingTabHandoff.tabId === tabId) {
+      pendingTabHandoff = null;
+    }
+    return true;
+  } catch {
+    contentPortsByTab.delete(tabId);
+    return false;
+  }
+}
+
+/**
+ * Switch active tab within the current window (wrapping at ends) via chrome.tabs.update ONLY.
+ * Never calls chrome.windows.update or steals focus.
+ */
+async function performTabSwitch(direction) {
+  if (tabSwitchInFlight) return;
+  tabSwitchInFlight = true;
+  try {
+    let tabs = await chrome.tabs.query({ currentWindow: true });
+    if (!tabs || tabs.length === 0) {
+      const win = await chrome.windows.getLastFocused({ populate: true, windowTypes: ['normal'] });
+      tabs = win?.tabs || [];
+    }
+    if (tabs.length <= 1) return;
+
+    tabs.sort((a, b) => a.index - b.index);
+    let curIdx = tabs.findIndex((t) => t.active);
+    if (curIdx < 0) curIdx = tabs.findIndex((t) => t.id === cachedActiveTabId);
+    if (curIdx < 0) curIdx = 0;
+
+    const nextIdx =
+      direction === 'next'
+        ? (curIdx + 1) % tabs.length
+        : (curIdx - 1 + tabs.length) % tabs.length;
+
+    const currentTab = tabs[curIdx];
+    const targetTab = tabs[nextIdx];
+    if (!targetTab?.id || targetTab.id === currentTab?.id) return;
+
+    // Cancel any active HOLD / drawing stroke / cursor on outgoing tab before switching
+    if (currentTab?.id) {
+      notifyTabDeactivate(currentTab.id, currentTab.url);
+    }
+
+    await chrome.tabs.update(targetTab.id, { active: true });
+
+    // Re-resolve active tab immediately and hand off cursor position
+    cachedActiveTabId = targetTab.id;
+    cachedActiveTabUrl = targetTab.url || null;
+    lastActiveTabCheckMs = Date.now();
+    await updateRestrictedIndicator(cachedActiveTabUrl);
+    syncTrackerNumHands();
+
+    if (!isRestrictedUrl(cachedActiveTabUrl)) {
+      const handoff = {
+        tabId: targetTab.id,
+        x: lastKnownNormX,
+        y: lastKnownNormY,
+        gesture: lastKnownGesture,
+        toast: formatTabToast(direction, targetTab.title),
+        createdAt: Date.now(),
+      };
+      pendingTabHandoff = handoff;
+
+      const settings = await getSettings();
+      const existingPort = contentPortsByTab.get(targetTab.id);
+      if (existingPort) {
+        postToContentTab(targetTab.id, cachedActiveTabUrl, { type: 'AIR_MOUSE_SETTINGS', settings });
+        postToContentTab(targetTab.id, cachedActiveTabUrl, { type: 'AIR_MOUSE_ACTIVE', enabled: true });
+        deliverHandoffToPort(targetTab.id, existingPort, handoff);
+      } else {
+        // Inject content script so the new tab receives the cursor & toast immediately on connect
+        await injectContentScriptIntoTab(targetTab.id, cachedActiveTabUrl);
+      }
+    }
+  } catch (err) {
+    console.warn('[Air Mouse SW] Tab switch failed:', err);
+  } finally {
+    tabSwitchInFlight = false;
+  }
+}
+
+function handleTabSwitchGestureFrame(gesture, nowMs) {
+  if (!isTabSwitchGesture(gesture)) {
+    resetTabGestureState();
+    return;
+  }
+
+  // Respect settings, popup open state, real-mouse pause, and annotation-mode lock
+  if (!cachedTabConfig.tabSwitchEnabled) return;
+  if (toolbarPopupPorts.size > 0) return;
+  if (cachedActiveTabId && pausedByTab.get(cachedActiveTabId)) return;
+  if (
+    cachedTabConfig.tabSwitchDisabledInAnnotate &&
+    cachedActiveTabId &&
+    annotationActiveByTab.get(cachedActiveTabId)
+  ) {
+    return;
+  }
+
+  const baseDir = gesture === GESTURES.THUMB_RIGHT ? 'next' : 'prev';
+  const effectiveDir = cachedTabConfig.tabSwitchSwapDirection
+    ? baseDir === 'next'
+      ? 'prev'
+      : 'next'
+    : baseDir;
+
+  const { tabSwitchHoldDelayMs, tabSwitchRepeatMs, tabSwitchCooldownMs } = cachedTabConfig;
+
+  let shouldSwitch = false;
+  if (tabGestureActive !== gesture) {
+    tabGestureActive = gesture;
+    tabGestureEnteredAtMs = nowMs;
+    tabGestureRepeating = false;
+    if (nowMs - tabGestureLastSwitchAtMs >= tabSwitchCooldownMs) {
+      shouldSwitch = true;
+    }
+  } else if (!tabGestureRepeating) {
+    if (
+      nowMs - tabGestureEnteredAtMs >= tabSwitchHoldDelayMs &&
+      nowMs - tabGestureLastSwitchAtMs >= tabSwitchCooldownMs
+    ) {
+      tabGestureRepeating = true;
+      shouldSwitch = true;
+    }
+  } else if (nowMs - tabGestureLastSwitchAtMs >= Math.max(tabSwitchCooldownMs, tabSwitchRepeatMs)) {
+    shouldSwitch = true;
+  }
+
+  if (shouldSwitch) {
+    tabGestureLastSwitchAtMs = nowMs;
+    performTabSwitch(effectiveDir);
+  }
+}
+
 // --- Start / Stop / Toggle ---
 
 const TRANSITION_LOCK_TTL_MS = 5000;
@@ -502,6 +695,9 @@ async function stopAirMouse(reason = 'user-stop') {
     trackerPort = null;
     latestDiagnostics = null;
     latestContentLatency = null;
+    resetTabGestureState();
+    pendingTabHandoff = null;
+    pausedByTab.clear();
     swRxPerSec = 0;
     swSendOkPerSec = 0;
     swSendFailPerSec = 0;
@@ -632,16 +828,44 @@ chrome.tabs.onActivated.addListener(async ({ tabId }) => {
       syncTrackerNumHands();
       if (!isRestrictedUrl(cachedActiveTabUrl)) {
         const settings = await getSettings();
-        postToContentTab(
-          cachedActiveTabId,
-          cachedActiveTabUrl,
-          { type: 'AIR_MOUSE_SETTINGS', settings },
-          true
-        );
-        postToContentTab(cachedActiveTabId, cachedActiveTabUrl, {
-          type: 'AIR_MOUSE_ACTIVE',
-          enabled: true,
-        });
+        const port = contentPortsByTab.get(cachedActiveTabId);
+        if (port) {
+          postToContentTab(cachedActiveTabId, cachedActiveTabUrl, {
+            type: 'AIR_MOUSE_SETTINGS',
+            settings,
+          });
+          postToContentTab(cachedActiveTabId, cachedActiveTabUrl, {
+            type: 'AIR_MOUSE_ACTIVE',
+            enabled: true,
+          });
+          if (pendingTabHandoff && pendingTabHandoff.tabId === cachedActiveTabId) {
+            deliverHandoffToPort(cachedActiveTabId, port, pendingTabHandoff);
+          } else {
+            deliverHandoffToPort(cachedActiveTabId, port, {
+              x: lastKnownNormX,
+              y: lastKnownNormY,
+              gesture: lastKnownGesture,
+              toast: null,
+            });
+          }
+        } else {
+          if (!pendingTabHandoff || pendingTabHandoff.tabId !== cachedActiveTabId) {
+            pendingTabHandoff = {
+              tabId: cachedActiveTabId,
+              x: lastKnownNormX,
+              y: lastKnownNormY,
+              gesture: lastKnownGesture,
+              toast: null,
+              createdAt: Date.now(),
+            };
+          }
+          postToContentTab(
+            cachedActiveTabId,
+            cachedActiveTabUrl,
+            { type: 'AIR_MOUSE_SETTINGS', settings },
+            true
+          );
+        }
       }
     }
   } catch {
@@ -675,6 +899,8 @@ chrome.tabs.onRemoved.addListener((tabId) => {
   lastInjectAttemptByTab.delete(tabId);
   contentPortsByTab.delete(tabId);
   annotationActiveByTab.delete(tabId);
+  pausedByTab.delete(tabId);
+  if (pendingTabHandoff?.tabId === tabId) pendingTabHandoff = null;
   if (tabId === cachedActiveTabId) {
     cachedActiveTabId = null;
     cachedActiveTabUrl = null;
@@ -709,6 +935,7 @@ chrome.storage.onChanged.addListener(async (changes, areaName) => {
   const settings = { ...DEFAULT_CONFIG, ...(changes.settings.newValue || {}) };
   settings.activeRegionMargin = clampActiveRegionMargin(settings.activeRegionMargin);
   cachedShowDiagnostics = Boolean(settings.showDiagnostics);
+  syncCachedTabConfig(settings);
 
   sendToTracker({ type: 'OFFSCREEN_SETTINGS', settings });
 
@@ -738,6 +965,21 @@ chrome.runtime.onConnect.addListener(async (port) => {
         if (typeof message.ts === 'number') {
           const hop = Math.max(0, swNow - message.ts);
           emaSwHopMs = emaSwHopMs === 0 ? hop : emaSwHopMs * 0.8 + hop * 0.2;
+        }
+
+        // Track last relative cursor position & gesture for seamless tab handoff & tab switching
+        if (Number.isFinite(message.x) && Number.isFinite(message.y)) {
+          lastKnownNormX = message.x;
+          lastKnownNormY = message.y;
+        }
+        const frameGesture = message.g >= 0 ? idToGesture(message.g) : null;
+        lastKnownGesture = frameGesture || GESTURES.IDLE;
+
+        // Evaluate tab-switching gestures in SW (works even on chrome:// pages!)
+        if (frameGesture) {
+          handleTabSwitchGestureFrame(frameGesture, swNow);
+        } else {
+          resetTabGestureState();
         }
 
         // Pause relaying to webpage ONLY while the toolbar popup is open
@@ -870,6 +1112,20 @@ chrome.runtime.onConnect.addListener(async (port) => {
       port.postMessage({ type: 'AIR_MOUSE_SETTINGS', settings });
       if (state.enabled && tabId === cachedActiveTabId) {
         port.postMessage({ type: 'AIR_MOUSE_ACTIVE', enabled: true });
+        if (
+          pendingTabHandoff &&
+          pendingTabHandoff.tabId === tabId &&
+          Date.now() - pendingTabHandoff.createdAt < 4000
+        ) {
+          deliverHandoffToPort(tabId, port, pendingTabHandoff);
+        } else {
+          deliverHandoffToPort(tabId, port, {
+            x: lastKnownNormX,
+            y: lastKnownNormY,
+            gesture: lastKnownGesture,
+            toast: null,
+          });
+        }
       }
     } catch {
       contentPortsByTab.delete(tabId);
@@ -884,6 +1140,10 @@ chrome.runtime.onConnect.addListener(async (port) => {
           if (tabId === cachedActiveTabId) {
             syncTrackerNumHands();
           }
+          break;
+        }
+        case 'CONTENT_PAUSED': {
+          pausedByTab.set(tabId, Boolean(msg.paused));
           break;
         }
         case 'CONTENT_LATENCY': {
@@ -923,6 +1183,7 @@ chrome.runtime.onConnect.addListener(async (port) => {
       if (contentPortsByTab.get(tabId) === port) {
         contentPortsByTab.delete(tabId);
       }
+      pausedByTab.delete(tabId);
       if (annotationActiveByTab.get(tabId)) {
         annotationActiveByTab.delete(tabId);
         if (tabId === cachedActiveTabId) {

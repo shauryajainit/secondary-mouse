@@ -31,6 +31,7 @@ const pointerGestureEl = document.getElementById('pointer-gesture');
 const toolGestureEl = document.getElementById('tool-gesture');
 const fpsTextEl = document.getElementById('fps-text');
 const aimLayersEl = document.getElementById('aim-layers');
+const tabSwitchOptionsEl = document.getElementById('tab-switch-options');
 
 const diagPanel = document.getElementById('diag-panel');
 const diagHostEl = document.getElementById('diag-host');
@@ -60,6 +61,8 @@ const sliderBindings = [
   { key: 'aimAssistSlowdownFactor', fmt: (v) => `${v.toFixed(2)}×` },
   { key: 'scrollBaseSpeed', fmt: (v) => `${Math.round(v)} px/s` },
   { key: 'scrollMaxSpeed', fmt: (v) => `${Math.round(v)} px/s` },
+  { key: 'tabSwitchRepeatMs', fmt: (v) => `${Math.round(v)} ms` },
+  { key: 'tabSwitchCooldownMs', fmt: (v) => `${Math.round(v)} ms` },
   { key: 'annotationWidth', fmt: (v) => `${Math.round(v)} px` },
   { key: 'drawSmoothing', fmt: (v) => `${Math.round(v * 100)}%` },
   { key: 'realInputPauseMs', fmt: (v) => `${Math.round(v / 1000)} s` },
@@ -70,6 +73,9 @@ const toggleKeys = [
   'aimAssistSlowdownEnabled',
   'aimAssistSnapEnabled',
   'aimAssistVisualEnabled',
+  'tabSwitchEnabled',
+  'tabSwitchSwapDirection',
+  'tabSwitchDisabledInAnnotate',
   'showDiagnostics',
 ];
 
@@ -99,6 +105,9 @@ function renderSettingsUI() {
   }
   if (aimLayersEl) {
     aimLayersEl.classList.toggle('is-disabled', !settings.aimAssistEnabled);
+  }
+  if (tabSwitchOptionsEl) {
+    tabSwitchOptionsEl.classList.toggle('is-disabled', !settings.tabSwitchEnabled);
   }
   document.querySelectorAll('[data-pointer-hand]').forEach((btn) => {
     btn.classList.toggle('is-selected', btn.dataset.pointerHand === settings.pointerHand);
@@ -218,6 +227,9 @@ for (const key of toggleKeys) {
     settings[key] = input.checked;
     if (key === 'aimAssistEnabled' && aimLayersEl) {
       aimLayersEl.classList.toggle('is-disabled', !settings.aimAssistEnabled);
+    }
+    if (key === 'tabSwitchEnabled' && tabSwitchOptionsEl) {
+      tabSwitchOptionsEl.classList.toggle('is-disabled', !settings.tabSwitchEnabled);
     }
     if (key === 'showDiagnostics' && diagPanel) {
       diagPanel.hidden = !settings.showDiagnostics;

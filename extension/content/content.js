@@ -516,8 +516,15 @@ if (!window.__airMouseContentLoaded) {
   let pausedUntilMs = 0;
   let manualPaused = false;
   let pauseReason = '';
+  let lastReportedPaused = false;
   let lastRealMoveX = null;
   let lastRealMoveY = null;
+
+  function reportPausedState(paused) {
+    if (paused === lastReportedPaused) return;
+    lastReportedPaused = paused;
+    postToSW({ type: 'CONTENT_PAUSED', paused });
+  }
 
   function triggerRealInputPause(reason, nowMs = performance.now()) {
     const durationMs = Math.max(1000, Number(config.realInputPauseMs) || 5000);
@@ -533,6 +540,7 @@ if (!window.__airMouseContentLoaded) {
 
   function updatePauseUI(nowMs) {
     const paused = isInputPaused(nowMs);
+    reportPausedState(paused);
     chipToggleBtn.dataset.paused = paused ? 'true' : 'false';
     chipPauseBtn.textContent = paused ? 'Resume Cursor' : 'Pause Cursor';
 
@@ -694,11 +702,13 @@ if (!window.__airMouseContentLoaded) {
     pausePill.hidden = true;
     manualPaused = false;
     pausedUntilMs = 0;
+    reportPausedState(false);
     lastFrameRxMs = 0;
     rxMsgsPerSec = 0;
     renderFps = 0;
     trackerFps = 0;
     pendingPaintFrame = null;
+    annotator.cancelActiveDrawing();
     cursor.hide();
     updateDebugChip(performance.now());
   }
@@ -827,6 +837,22 @@ if (!window.__airMouseContentLoaded) {
     if (message.type === 'AIR_MOUSE_TOAST' && message.message) {
       ensureHostAttached();
       cursor.showToast(message.message, message.kind || 'info');
+      return;
+    }
+
+    if (message.type === 'AIR_MOUSE_HANDOFF') {
+      ensureHostAttached();
+      const nowMs = performance.now();
+      extensionActive = true;
+      lastFrameRxMs = nowMs;
+      chipWrap.hidden = false;
+      if (!isInputPaused(nowMs)) {
+        cursor.setPositionFromHandoff(message.x, message.y, message.gesture, nowMs);
+      }
+      updatePauseUI(nowMs);
+      if (message.toast) {
+        cursor.showToast(message.toast, 'info');
+      }
     }
   }
 

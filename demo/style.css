@@ -969,6 +969,19 @@ code {
   color: #ddd6fe;
 }
 
+.gesture-big[data-gesture='THUMB_LEFT'],
+.gesture-big[data-gesture='THUMB_RIGHT'] {
+  background: rgba(45, 212, 191, 0.2);
+  border-color: rgba(45, 212, 191, 0.75);
+  color: #99f6e4;
+}
+
+.badge--thumb-tab {
+  background: rgba(45, 212, 191, 0.18);
+  color: #5eead4;
+  border: 1px solid rgba(45, 212, 191, 0.45);
+}
+
 .gesture-big[data-gesture='OK_SIGN'] {
   background: rgba(236, 72, 153, 0.22);
   border-color: rgba(244, 114, 182, 0.75);
@@ -1126,6 +1139,10 @@ code {
 .event-log__tag[data-type='scroll'] {
   background: rgba(167, 139, 250, 0.22);
   color: #ddd6fe;
+}
+.event-log__tag[data-type='tab switch'] {
+  background: rgba(45, 212, 191, 0.22);
+  color: #99f6e4;
 }
 .event-log__tag[data-type='annotate'] {
   background: rgba(239, 68, 68, 0.22);

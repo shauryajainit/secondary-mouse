@@ -144,11 +144,23 @@ errorDismiss.addEventListener('click', clearError);
 const pointerStabilizer = new GestureStabilizer(config);
 const toolStabilizer = new GestureStabilizer(config);
 
-const cursor = new VirtualCursor(config, (ev) => {
-  const coords = `(${ev.x}, ${ev.y})`;
-  const detail = ev.target ? `${ev.target} ${coords}` : coords;
-  appendLog(ev.type, ev.detail ? `${detail} — ${ev.detail}` : detail);
-});
+const cursor = new VirtualCursor(
+  config,
+  (ev) => {
+    const coords = `(${ev.x}, ${ev.y})`;
+    const detail = ev.target ? `${ev.target} ${coords}` : coords;
+    appendLog(ev.type, ev.detail ? `${detail} — ${ev.detail}` : detail);
+  },
+  {
+    onTabSwitch: ({ direction, gesture, repeat }) => {
+      const arrow = direction === 'next' ? '→' : '←';
+      const label = direction === 'next' ? 'Next tab' : 'Prev tab';
+      const suffix = repeat ? ' (hold repeat)' : '';
+      appendLog('tab switch', `${arrow} ${label} via ${gesture}${suffix}`);
+      cursor.showToast(`${arrow} ${label} (${gesture}${suffix})`, 'info');
+    },
+  }
+);
 
 function updateAnnotationUI() {
   const st = annotator.getState();
@@ -476,6 +488,14 @@ const sliderBindings = [
     format: (v) => `${Math.round(v)} px/s`,
   },
   {
+    key: 'tabSwitchRepeatMs',
+    format: (v) => `${Math.round(v)} ms`,
+  },
+  {
+    key: 'tabSwitchCooldownMs',
+    format: (v) => `${Math.round(v)} ms`,
+  },
+  {
     key: 'annotationWidth',
     format: (v) => `${Math.round(v)} px`,
   },
@@ -506,6 +526,9 @@ const toggleKeys = [
   'aimAssistSlowdownEnabled',
   'aimAssistSnapEnabled',
   'aimAssistVisualEnabled',
+  'tabSwitchEnabled',
+  'tabSwitchSwapDirection',
+  'tabSwitchDisabledInAnnotate',
 ];
 
 function syncTogglesFromConfig() {

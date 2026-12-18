@@ -176,6 +176,16 @@ export class AnnotationOverlay {
     }
   }
 
+  cancelActiveDrawing() {
+    if (!this.activeDrawing) return false;
+    this.activeDrawing = null;
+    this.liveRadiusPx = 0;
+    this._smoothPenX = null;
+    this._smoothPenY = null;
+    this.render();
+    return true;
+  }
+
   undo(source = 'gesture') {
     if (this.activeDrawing) {
       this.activeDrawing = null;

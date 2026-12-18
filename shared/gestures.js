@@ -17,9 +17,11 @@ export const GESTURES = Object.freeze({
   OK_SIGN: 'OK_SIGN',
   OPEN_PALM: 'OPEN_PALM',
   FIST: 'FIST',
+  THUMB_LEFT: 'THUMB_LEFT',
+  THUMB_RIGHT: 'THUMB_RIGHT',
 });
 
-// Compact numeric wire IDs for low-latency port messaging (gesture definitions unchanged)
+// Compact numeric wire IDs for low-latency port messaging
 export const GESTURE_LIST = Object.freeze([
   GESTURES.IDLE,
   GESTURES.POINT,
@@ -31,6 +33,8 @@ export const GESTURE_LIST = Object.freeze([
   GESTURES.OK_SIGN,
   GESTURES.OPEN_PALM,
   GESTURES.FIST,
+  GESTURES.THUMB_LEFT,
+  GESTURES.THUMB_RIGHT,
 ]);
 
 export const GESTURE_TO_ID = Object.freeze(
@@ -74,10 +78,18 @@ export const DEFAULT_GESTURE_CONFIG = Object.freeze({
   fingerExtensionMargin: 0.08,
   // Consecutive frames of the same raw gesture before switching committed state
   gestureConfirmFrames: 4,
+  // Stricter debounce (frames) before entering THUMB_LEFT / THUMB_RIGHT tab switching
+  tabSwitchConfirmFrames: 5,
   // Faster exit debounce (frames) when leaving THUMB_UP / THUMB_DOWN scroll
   scrollExitFrames: 2,
   // Minimum vertical offset (as fraction of palm size) for THUMB_UP / THUMB_DOWN
   thumbVerticalMargin: 0.25,
+  // Minimum thumb MCP->TIP vector length (fraction of palm size) so half-curled thumbs don't trigger
+  thumbMinVectorRatio: 0.42,
+  // Max angle from horizontal (degrees) for THUMB_LEFT / THUMB_RIGHT (~30 deg)
+  thumbSidewaysMaxAngleDeg: 30,
+  // Max angle from vertical (degrees) for THUMB_UP / THUMB_DOWN (~40 deg; 30-50 deg is IDLE dead zone)
+  thumbVerticalMaxAngleDeg: 40,
   // Minimum distance from thumb tip to index MCP (as fraction of palm size) to reject tucked fist
   thumbTuckMinRatio: 0.45,
   // Max distance between thumb tip and index tip (normalized by wrist-to-middle-MCP) for OK_SIGN
@@ -121,11 +133,13 @@ function isThumbExtended(landmarks, margin, tuckMinRatio) {
  * - 1 finger (index only)                             -> POINT
  * - 2 fingers (index + middle)                        -> CLICK
  * - 3 fingers (index + middle + ring)                 -> HOLD
- * - Thumb only, clearly vertical UP                   -> THUMB_UP (scroll up)
- * - Thumb only, clearly vertical DOWN                 -> THUMB_DOWN (scroll down)
- * - All 5 fingers extended                            -> OPEN_PALM (park cursor; exit annotate on tool hand)
- * - All 5 fingers curled                              -> FIST (park cursor; undo on tool hand)
- * - Sideways thumb or other poses                     -> IDLE
+ * - Thumb only, clearly vertical UP (<=40° from vertical)     -> THUMB_UP (scroll up)
+ * - Thumb only, clearly vertical DOWN (<=40° from vertical)   -> THUMB_DOWN (scroll down)
+ * - Thumb only, clearly sideways RIGHT (<=30° from horiz, mirrored) -> THUMB_RIGHT (next tab)
+ * - Thumb only, clearly sideways LEFT (<=30° from horiz, mirrored)  -> THUMB_LEFT (prev tab)
+ * - All 5 fingers extended                                    -> OPEN_PALM (park cursor; exit annotate on tool hand)
+ * - All 5 fingers curled                                      -> FIST (park cursor; undo on tool hand)
+ * - Diagonal thumb (dead zone 30°–50°) or other poses         -> IDLE
  *
  * @param {Array<{x: number, y: number, z?: number}> | null} landmarks
  * @param {Partial<typeof DEFAULT_GESTURE_CONFIG>} [config]
@@ -146,6 +160,12 @@ export function classifyGesture(landmarks, config = DEFAULT_GESTURE_CONFIG) {
   const margin = config.fingerExtensionMargin ?? DEFAULT_GESTURE_CONFIG.fingerExtensionMargin;
   const thumbVerticalMargin =
     config.thumbVerticalMargin ?? DEFAULT_GESTURE_CONFIG.thumbVerticalMargin;
+  const thumbMinVectorRatio =
+    config.thumbMinVectorRatio ?? DEFAULT_GESTURE_CONFIG.thumbMinVectorRatio;
+  const thumbSidewaysMaxAngleDeg =
+    config.thumbSidewaysMaxAngleDeg ?? DEFAULT_GESTURE_CONFIG.thumbSidewaysMaxAngleDeg;
+  const thumbVerticalMaxAngleDeg =
+    config.thumbVerticalMaxAngleDeg ?? DEFAULT_GESTURE_CONFIG.thumbVerticalMaxAngleDeg;
   const thumbTuckMinRatio =
     config.thumbTuckMinRatio ?? DEFAULT_GESTURE_CONFIG.thumbTuckMinRatio;
   const okPinchThreshold = config.okPinchThreshold ?? DEFAULT_GESTURE_CONFIG.okPinchThreshold;
@@ -192,22 +212,38 @@ export function classifyGesture(landmarks, config = DEFAULT_GESTURE_CONFIG) {
     !fingers.ring &&
     !fingers.pinky
   ) {
-    // Thumb-only pose: distinguish vertical THUMB_UP / THUMB_DOWN from sideways thumb (IDLE).
+    // Thumb-only pose: classify direction in the MIRRORED user-facing view using
+    // the thumb MCP -> thumb TIP vector so right/left match what the user sees regardless of hand.
     const thumbMcp = landmarks[LANDMARK.THUMB_MCP];
-    const vMargin = palmSize * thumbVerticalMargin;
-    const dx = Math.abs(thumbTip.x - thumbMcp.x);
-    const dyUp = thumbMcp.y - thumbTip.y;
-    const dyDown = thumbTip.y - thumbMcp.y;
+    const vxMirrored = thumbMcp.x - thumbTip.x; // >0 = user's right in mirrored view, <0 = user's left
+    const vy = thumbTip.y - thumbMcp.y;         // <0 = up, >0 = down
+    const vecLen = Math.hypot(vxMirrored, vy);
+    const minVecLen = palmSize * thumbMinVectorRatio;
 
-    const clearlyUp =
-      dyUp > vMargin && thumbTip.y < wrist.y - vMargin && dyUp > dx * 1.15;
-    const clearlyDown =
-      dyDown > vMargin && thumbTip.y > wrist.y + vMargin && dyDown > dx * 1.15;
+    if (vecLen >= minVecLen) {
+      // Angle from horizontal in [0°, 90°]: 0° = pure horizontal, 90° = pure vertical
+      const angleFromHorizDeg = (Math.atan2(Math.abs(vy), Math.abs(vxMirrored)) * 180) / Math.PI;
+      const angleFromVertDeg = 90 - angleFromHorizDeg;
+      const vMargin = palmSize * thumbVerticalMargin;
 
-    if (clearlyUp) {
-      gesture = GESTURES.THUMB_UP;
-    } else if (clearlyDown) {
-      gesture = GESTURES.THUMB_DOWN;
+      if (angleFromHorizDeg <= thumbSidewaysMaxAngleDeg) {
+        gesture = vxMirrored > 0 ? GESTURES.THUMB_RIGHT : GESTURES.THUMB_LEFT;
+      } else if (angleFromVertDeg <= thumbVerticalMaxAngleDeg) {
+        const dyUp = -vy;
+        const dyDown = vy;
+        const clearlyUp = dyUp > vMargin && thumbTip.y < wrist.y - vMargin;
+        const clearlyDown = dyDown > vMargin && thumbTip.y > wrist.y + vMargin;
+        if (clearlyUp) {
+          gesture = GESTURES.THUMB_UP;
+        } else if (clearlyDown) {
+          gesture = GESTURES.THUMB_DOWN;
+        } else {
+          gesture = GESTURES.IDLE;
+        }
+      } else {
+        // Diagonal dead zone (~30° to ~50° from horizontal) -> IDLE
+        gesture = GESTURES.IDLE;
+      }
     } else {
       gesture = GESTURES.IDLE;
     }
@@ -236,6 +272,10 @@ export function classifyGesture(landmarks, config = DEFAULT_GESTURE_CONFIG) {
 
 export function isScrollGesture(gesture) {
   return gesture === GESTURES.THUMB_UP || gesture === GESTURES.THUMB_DOWN;
+}
+
+export function isTabSwitchGesture(gesture) {
+  return gesture === GESTURES.THUMB_LEFT || gesture === GESTURES.THUMB_RIGHT;
 }
 
 /**
@@ -286,6 +326,12 @@ export class GestureStabilizer {
       1,
       Math.round(this.config.gestureConfirmFrames ?? DEFAULT_GESTURE_CONFIG.gestureConfirmFrames)
     );
+    const tabSwitchFrames = Math.max(
+      1,
+      Math.round(
+        this.config.tabSwitchConfirmFrames ?? DEFAULT_GESTURE_CONFIG.tabSwitchConfirmFrames
+      )
+    );
     const scrollExitFrames = Math.max(
       1,
       Math.min(
@@ -304,7 +350,11 @@ export class GestureStabilizer {
     }
 
     const exitingScroll = isScrollGesture(this.committed) && !isScrollGesture(this.candidate);
-    const requiredFrames = exitingScroll ? scrollExitFrames : enterFrames;
+    const requiredFrames = exitingScroll
+      ? scrollExitFrames
+      : isTabSwitchGesture(this.candidate)
+        ? tabSwitchFrames
+        : enterFrames;
 
     let changed = false;
     if (this.candidate !== this.committed && this.candidateFrames >= requiredFrames) {

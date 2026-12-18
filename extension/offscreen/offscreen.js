@@ -20,6 +20,7 @@ import {
   LANDMARK,
   classifyGesture,
   gestureToId,
+  isTabSwitchGesture,
 } from '../shared/gestures.js';
 import {
   OneEuroFilter,
@@ -268,8 +269,11 @@ const tracker = new HandTracker({
     const qrx = isHold ? quant4(lastMappedX) : 0;
     const qry = isHold ? quant4(lastMappedY) : 0;
 
-    // Skip sending when nothing meaningful changed (with periodic keepalive while active)
+    // Skip sending when nothing meaningful changed (with periodic keepalive while active;
+    // faster 100ms heartbeat while holding THUMB_LEFT/THUMB_RIGHT so hold-to-repeat stays crisp)
     const nowEpoch = Date.now();
+    const keepaliveMs =
+      pointerPresent && isTabSwitchGesture(pointerGesture) ? 100 : KEEPALIVE_FRAME_MS;
     const stateKey = isHold
       ? `${gId}|${rgId}|${pointerChanged ? 1 : 0}|${qx}|${qy}|${qrx}|${qry}|${tgId}`
       : `${gId}|${rgId}|${pointerChanged ? 1 : 0}|${qx}|${qy}|${tgId}`;
@@ -277,7 +281,7 @@ const tracker = new HandTracker({
     const shouldSend =
       stateKey !== lastSentKey ||
       pointerChanged ||
-      (pointerPresent && nowEpoch - lastSentEpochMs >= KEEPALIVE_FRAME_MS) ||
+      (pointerPresent && nowEpoch - lastSentEpochMs >= keepaliveMs) ||
       (config.showDiagnostics && nowEpoch - lastSentEpochMs >= 250);
 
     if (shouldSend) {
