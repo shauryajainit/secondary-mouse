@@ -1,16 +1,19 @@
 /**
- * extension/popup/popup.js — Extension toolbar popup UI.
+ * extension/popup/popup.js — Shared controller for Toolbar Popup and Side Panel.
  *
- * - Toggles Air Mouse ON/OFF via the service worker.
- * - Shows a clear permission CTA when camera access hasn't been granted yet.
- * - Connects a port ('popup-preview') so the offscreen tracker streams live
- *   mirrored camera + landmark preview frames ONLY while the popup is open.
- * - Reads and writes settings in chrome.storage.sync (live-synced to tracker & tabs).
+ * - Renders immediately from chrome.storage.local + chrome.storage.sync (<2 ms)
+ *   without ever awaiting the tracker or service worker.
+ * - Connects a lightweight preview port ('popup-preview' or 'sidepanel-preview')
+ *   AFTER first paint so live preview & stage-by-stage latency diagnostics fill in.
+ * - Provides a one-click button to open the persistent Side Panel fallback surface.
  */
 
 import { DEFAULT_CONFIG } from '../shared/config.js';
 
+const IS_SIDEPANEL = document.body?.dataset?.surface === 'sidepanel';
+
 const powerToggle = document.getElementById('power-toggle');
+const openSidepanelBtn = document.getElementById('open-sidepanel-btn');
 const camBar = document.getElementById('camera-active-bar');
 const restrictedBanner = document.getElementById('restricted-banner');
 const permBanner = document.getElementById('permission-banner');
@@ -30,24 +33,26 @@ const aimLayersEl = document.getElementById('aim-layers');
 const diagPanel = document.getElementById('diag-panel');
 const diagHostEl = document.getElementById('diag-host');
 const diagFpsEl = document.getElementById('diag-fps');
-const diagReadyEl = document.getElementById('diag-ready');
-const diagTrackEl = document.getElementById('diag-track');
-const diagAgeEl = document.getElementById('diag-age');
+const diagStageDetEl = document.getElementById('diag-stage-det');
+const diagStageGestEl = document.getElementById('diag-stage-gest');
+const diagStageSwEl = document.getElementById('diag-stage-sw');
+const diagStageTotalEl = document.getElementById('diag-stage-total');
+const diagHandsEl = document.getElementById('diag-hands');
 const diagRelayEl = document.getElementById('diag-relay');
-const diagSwEl = document.getElementById('diag-sw');
-const diagNormEl = document.getElementById('diag-norm');
 const diagTabEl = document.getElementById('diag-tab');
-const diagInitEl = document.getElementById('diag-init');
-const diagReasonEl = document.getElementById('diag-reason');
+const diagAgeEl = document.getElementById('diag-age');
 const diagErrEl = document.getElementById('diag-err');
 
 let settings = { ...DEFAULT_CONFIG };
 let saveTimer = null;
+let lastFps = 0;
+let lastTotalMs = null;
 
 const sliderBindings = [
   { key: 'activeRegionMargin', fmt: (v) => `${Math.round((1 - 2 * v) * 100)}%` },
   { key: 'smoothMinCutoff', fmt: (v) => `${v.toFixed(1)} Hz` },
   { key: 'smoothBeta', fmt: (v) => v.toFixed(1) },
+  { key: 'predictionMs', fmt: (v) => `${Math.round(v)} ms` },
   { key: 'aimAssistRadius', fmt: (v) => `${Math.round(v)} px` },
   { key: 'aimAssistSnapStrength', fmt: (v) => `${Math.round(v * 100)}%` },
   { key: 'aimAssistSlowdownFactor', fmt: (v) => `${v.toFixed(2)}×` },
@@ -70,7 +75,13 @@ function scheduleSaveSettings() {
   if (saveTimer) clearTimeout(saveTimer);
   saveTimer = setTimeout(async () => {
     await chrome.storage.sync.set({ settings });
-  }, 60);
+  }, 50);
+}
+
+function updateFpsSummary() {
+  if (!fpsTextEl) return;
+  const totalStr = typeof lastTotalMs === 'number' ? `${lastTotalMs.toFixed(1)} ms` : '-- ms';
+  fpsTextEl.textContent = `${lastFps} fps · ${totalStr}`;
 }
 
 function renderSettingsUI() {
@@ -93,41 +104,64 @@ function renderSettingsUI() {
   document.querySelectorAll('[data-pen-color]').forEach((btn) => {
     btn.classList.toggle('is-selected', btn.dataset.penColor === settings.annotationColor);
   });
-  document.querySelectorAll('[data-host-mode]').forEach((btn) => {
-    btn.classList.toggle('is-selected', btn.dataset.hostMode === settings.trackerHostMode);
-  });
   if (diagPanel) {
     diagPanel.hidden = !settings.showDiagnostics;
   }
 }
 
+function fmtMs(v) {
+  return typeof v === 'number' && Number.isFinite(v) ? v.toFixed(1) : '--';
+}
+
 function renderDiagnostics(diag) {
   if (!diagPanel || !diag) return;
-  diagHostEl.textContent = `${diag.hostMode || '--'} (${diag.loopDriver || '--'})`;
-  diagFpsEl.textContent = `${diag.loopFps ?? 0} / ${diag.detectFps ?? 0}`;
-  diagReadyEl.textContent = String(diag.videoReadyState ?? '--');
-  diagTrackEl.textContent = diag.trackState || '--';
-  diagAgeEl.textContent =
-    typeof diag.lastResultAgeMs === 'number' && diag.lastResultAgeMs >= 0
-      ? `${diag.lastResultAgeMs} ms`
-      : '--';
-  diagRelayEl.textContent = `${diag.relayedPerSec ?? 0}/s`;
-  if (diagSwEl) diagSwEl.textContent = `${diag.swRxPerSec ?? 0} / ${diag.swSendFailPerSec ?? 0}`;
-  if (diagNormEl) {
-    diagNormEl.textContent =
-      typeof diag.normX === 'number' && typeof diag.normY === 'number'
-        ? `${diag.normX}, ${diag.normY}`
-        : '--';
+  const cl = diag.contentLatency || {};
+  const stages = diag.stages || {};
+
+  if (typeof diag.detectFps === 'number') lastFps = diag.detectFps;
+  if (typeof cl.totalMs === 'number') lastTotalMs = cl.totalMs;
+  updateFpsSummary();
+
+  if (diagHostEl) {
+    diagHostEl.textContent = `${diag.hostMode || 'offscreen'} / ${diag.delegate || '--'}`;
+  }
+  if (diagFpsEl) {
+    diagFpsEl.textContent = `${diag.detectFps ?? 0} / ${cl.renderFps ?? 0}`;
+  }
+  if (diagStageDetEl) {
+    diagStageDetEl.textContent = `${fmtMs(stages.camMs)} / ${fmtMs(stages.detectMs)}`;
+  }
+  if (diagStageGestEl) {
+    diagStageGestEl.textContent = `${fmtMs(stages.gestureMs)} / ${fmtMs(stages.smoothMs)}`;
+  }
+  if (diagStageSwEl) {
+    diagStageSwEl.textContent = `${fmtMs(diag.swHopMs)} / ${fmtMs(cl.contentProcMs)}`;
+  }
+  if (diagStageTotalEl) {
+    diagStageTotalEl.textContent = `${fmtMs(cl.paintMs)} / ${fmtMs(cl.totalMs)}`;
+  }
+  if (diagHandsEl) {
+    diagHandsEl.textContent = `${diag.numHands ?? 1}H · ${diag.detectWidth ?? 320}×${diag.detectHeight ?? 240}`;
+  }
+  if (diagRelayEl) {
+    const portTag = diag.contentPortConnected ? 'port' : 'no-port';
+    diagRelayEl.textContent = `${diag.relayedPerSec ?? 0}/s (${portTag})`;
   }
   if (diagTabEl) {
     diagTabEl.textContent = diag.activeTabId
-      ? `#${diag.activeTabId} ${diag.activeTabRestricted ? '(restricted)' : ''}`
+      ? `#${diag.activeTabId}${diag.activeTabRestricted ? ' (restricted)' : ''}`
       : 'none';
     diagTabEl.title = diag.activeTabUrl || '';
   }
-  diagInitEl.textContent = `${diag.initCount ?? 0} (${diag.delegate || '--'})`;
-  diagReasonEl.textContent = diag.lastInitReason || '--';
-  if (diagErrEl) diagErrEl.textContent = diag.lastSendError || 'none';
+  if (diagAgeEl) {
+    diagAgeEl.textContent =
+      typeof diag.lastResultAgeMs === 'number' && diag.lastResultAgeMs >= 0
+        ? `${diag.lastResultAgeMs} ms`
+        : '--';
+  }
+  if (diagErrEl) {
+    diagErrEl.textContent = diag.lastSendError || 'none';
+  }
 }
 
 function renderRuntimeUI(state) {
@@ -153,7 +187,9 @@ function renderRuntimeUI(state) {
     previewStatusText.textContent = state.lastError || 'Air Mouse is OFF';
     pointerGestureEl.textContent = 'NO HAND';
     toolGestureEl.textContent = '--';
-    fpsTextEl.textContent = '0';
+    lastFps = 0;
+    lastTotalMs = null;
+    updateFpsSummary();
   } else if (previewImg.hidden) {
     previewStatusText.textContent =
       state.status === 'running' ? 'Loading preview...' : 'Starting camera & MediaPipe...';
@@ -188,14 +224,6 @@ for (const key of toggleKeys) {
   });
 }
 
-document.querySelectorAll('[data-host-mode]').forEach((btn) => {
-  btn.addEventListener('click', () => {
-    settings.trackerHostMode = btn.dataset.hostMode === 'window' ? 'window' : 'auto';
-    renderSettingsUI();
-    scheduleSaveSettings();
-  });
-});
-
 document.querySelectorAll('[data-pointer-hand]').forEach((btn) => {
   btn.addEventListener('click', () => {
     settings.pointerHand = btn.dataset.pointerHand === 'left' ? 'left' : 'right';
@@ -220,19 +248,33 @@ resetBtn.addEventListener('click', async () => {
 
 async function openSetup() {
   await chrome.runtime.sendMessage({ type: 'OPEN_SETUP' });
-  window.close();
+  if (!IS_SIDEPANEL) window.close();
 }
 
 openSetupBtn.addEventListener('click', openSetup);
 setupLinkBtn.addEventListener('click', openSetup);
+
+if (openSidepanelBtn) {
+  openSidepanelBtn.addEventListener('click', async () => {
+    try {
+      const win = await chrome.windows.getCurrent();
+      if (win?.id && chrome.sidePanel?.open) {
+        await chrome.sidePanel.open({ windowId: win.id });
+        if (!IS_SIDEPANEL) window.close();
+      }
+    } catch (err) {
+      console.warn('[Air Mouse Popup] Failed to open side panel:', err);
+    }
+  });
+}
 
 powerToggle.addEventListener('change', async () => {
   const wantEnabled = powerToggle.checked;
   powerToggle.disabled = true;
   try {
     await chrome.runtime.sendMessage({ type: 'SET_ENABLED', enabled: wantEnabled });
-    const latest = await chrome.runtime.sendMessage({ type: 'GET_STATE' });
-    renderRuntimeUI(latest);
+  } catch {
+    // Storage listener will reflect real state
   } finally {
     powerToggle.disabled = false;
   }
@@ -259,13 +301,13 @@ async function loadLocalStateFast() {
     status: localData.status || 'idle',
     lastError: localData.lastError || null,
     lastErrorCode: localData.lastErrorCode || null,
-    activeHostMode: localData.activeHostMode || 'offscreen',
+    activeHostMode: 'offscreen',
     activeTabRestricted: Boolean(localData.activeTabRestricted),
   });
 }
 
-// React to state updates directly from chrome.storage (no heavy SW round-trip!)
-chrome.storage.onChanged.addListener(async (_changes, areaName) => {
+// React immediately to state & settings updates from chrome.storage
+chrome.storage.onChanged.addListener(async (changes, areaName) => {
   if (areaName === 'local') {
     const localData = await chrome.storage.local.get([
       'enabled',
@@ -277,17 +319,21 @@ chrome.storage.onChanged.addListener(async (_changes, areaName) => {
       'activeTabRestricted',
     ]);
     renderRuntimeUI(localData);
+  } else if (areaName === 'sync' && changes.settings?.newValue) {
+    settings = { ...DEFAULT_CONFIG, ...changes.settings.newValue };
+    renderSettingsUI();
   }
 });
 
-// 1. Paint popup immediately from local chrome.storage (<2ms, never blocks popup open)
+// 1. Paint immediately from chrome.storage (<2ms, never awaits tracker or SW)
 loadLocalStateFast();
 
-// 2. After first paint, open lightweight preview port (never restarts the tracker)
+// 2. After first paint, connect lightweight preview port to stream live status & preview
 requestAnimationFrame(() => {
   setTimeout(() => {
     try {
-      const previewPort = chrome.runtime.connect({ name: 'popup-preview' });
+      const portName = IS_SIDEPANEL ? 'sidepanel-preview' : 'popup-preview';
+      const previewPort = chrome.runtime.connect({ name: portName });
       previewPort.onMessage.addListener((msg) => {
         if (msg?.type === 'TRACKER_DIAGNOSTICS' && msg.diagnostics) {
           renderDiagnostics(msg.diagnostics);
@@ -299,13 +345,15 @@ requestAnimationFrame(() => {
           previewImg.hidden = false;
           previewPlaceholder.hidden = true;
         }
-        fpsTextEl.textContent = String(msg.fps ?? 0);
-        pointerGestureEl.textContent = msg.pointer?.present ? msg.pointer.gesture : 'NO HAND';
-        toolGestureEl.textContent = msg.tool?.present ? msg.tool.gesture : '--';
+        if (typeof msg.fps === 'number') {
+          lastFps = msg.fps;
+          updateFpsSummary();
+        }
+        pointerGestureEl.textContent = msg.pointerGesture || 'NO HAND';
+        toolGestureEl.textContent = msg.toolGesture || '--';
       });
     } catch {
       // Ignore if SW is momentarily unavailable
     }
-  }, 20);
+  }, 16);
 });
-

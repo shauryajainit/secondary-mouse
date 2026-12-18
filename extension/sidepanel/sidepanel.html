@@ -1,0 +1,243 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Air Mouse — Side Panel</title>
+    <link rel="stylesheet" href="../popup/popup.css" />
+  </head>
+  <body data-surface="sidepanel">
+    <header class="header">
+      <div class="header__brand">
+        <div class="brand-dot" aria-hidden="true"></div>
+        <div>
+          <h1>Air Mouse</h1>
+          <span class="shortcut-hint">Side Panel · Toggle: Alt+Shift+A</span>
+        </div>
+      </div>
+
+      <div class="header__right">
+        <label class="power-switch" aria-label="Toggle Air Mouse ON or OFF">
+          <input type="checkbox" id="power-toggle" />
+          <span class="power-switch__track"><span class="power-switch__thumb"></span></span>
+        </label>
+      </div>
+    </header>
+
+    <div id="camera-active-bar" class="cam-bar" hidden>
+      <span class="cam-bar__dot"></span>
+      <span>Camera active locally in offscreen worker (never uploaded)</span>
+    </div>
+
+    <div id="restricted-banner" class="restricted-banner" hidden>
+      Air Mouse can't run on this page (switch to any http/https tab).
+    </div>
+
+    <div id="permission-banner" class="perm-banner" hidden>
+      <div class="perm-banner__text">
+        <strong>Camera permission needed</strong>
+        <span id="permission-banner-msg">Grant webcam access once in Setup so tracking can run across tabs.</span>
+      </div>
+      <button id="open-setup-btn" class="btn btn--primary btn--sm" type="button">
+        Open Camera Setup
+      </button>
+    </div>
+
+    <!-- Live Mirrored Camera Preview & Status -->
+    <section class="preview-card">
+      <div class="preview-stage">
+        <img id="preview-img" alt="Mirrored camera preview with hand landmarks" hidden />
+        <div id="preview-placeholder" class="preview-placeholder">
+          <span id="preview-status-text">Air Mouse is OFF</span>
+        </div>
+      </div>
+
+      <div class="telemetry">
+        <div class="telemetry__row">
+          <span class="label">Pointer</span>
+          <span id="pointer-gesture" class="badge">NO HAND</span>
+        </div>
+        <div class="telemetry__row">
+          <span class="label">Tool Hand</span>
+          <span id="tool-gesture" class="badge badge--tool">--</span>
+        </div>
+        <div class="telemetry__row">
+          <span class="label">FPS / E2E</span>
+          <strong id="fps-text" class="fps-num">0 fps · -- ms</strong>
+        </div>
+      </div>
+    </section>
+
+    <!-- Live Settings Panel (persisted in chrome.storage.sync) -->
+    <section class="settings">
+      <div class="settings__header">
+        <h2>Settings</h2>
+        <div class="settings__actions">
+          <button id="setup-link-btn" class="btn btn--ghost btn--xs" type="button">Camera Setup</button>
+          <button id="reset-btn" class="btn btn--ghost btn--xs" type="button">Defaults</button>
+        </div>
+      </div>
+
+      <div class="setting-row">
+        <span>Pointer Hand</span>
+        <div class="segmented" role="group" aria-label="Pointer hand">
+          <button type="button" class="seg-btn is-selected" data-pointer-hand="right">Right</button>
+          <button type="button" class="seg-btn" data-pointer-hand="left">Left</button>
+        </div>
+      </div>
+
+      <label class="slider-row">
+        <div class="slider-row__head">
+          <span>Active Region</span>
+          <output id="val-activeRegionMargin">70%</output>
+        </div>
+        <input type="range" id="slider-activeRegionMargin" min="0" max="0.35" step="0.01" value="0.15" />
+      </label>
+
+      <label class="slider-row">
+        <div class="slider-row__head">
+          <span>Smoothing Stillness (Min Cutoff)</span>
+          <output id="val-smoothMinCutoff">0.7 Hz</output>
+        </div>
+        <input type="range" id="slider-smoothMinCutoff" min="0.2" max="3.0" step="0.1" value="0.7" />
+      </label>
+
+      <label class="slider-row">
+        <div class="slider-row__head">
+          <span>Fast Responsiveness (Beta)</span>
+          <output id="val-smoothBeta">25.0</output>
+        </div>
+        <input type="range" id="slider-smoothBeta" min="0" max="60" step="1" value="25" />
+      </label>
+
+      <label class="slider-row">
+        <div class="slider-row__head">
+          <span>Velocity Prediction Lead</span>
+          <output id="val-predictionMs">28 ms</output>
+        </div>
+        <input type="range" id="slider-predictionMs" min="0" max="80" step="2" value="28" />
+      </label>
+
+      <hr class="divider" />
+      <div class="setting-row">
+        <strong>Aim Assist</strong>
+        <label class="mini-switch">
+          <input type="checkbox" id="toggle-aimAssistEnabled" checked />
+          <span class="mini-switch__track"><span class="mini-switch__thumb"></span></span>
+        </label>
+      </div>
+
+      <div class="layers-row" id="aim-layers">
+        <label class="chip"><input type="checkbox" id="toggle-aimAssistSlowdownEnabled" checked />Slowdown</label>
+        <label class="chip"><input type="checkbox" id="toggle-aimAssistSnapEnabled" checked />Snap</label>
+        <label class="chip"><input type="checkbox" id="toggle-aimAssistVisualEnabled" checked />Visual</label>
+      </div>
+
+      <label class="slider-row">
+        <div class="slider-row__head">
+          <span>Snap Radius</span>
+          <output id="val-aimAssistRadius">60 px</output>
+        </div>
+        <input type="range" id="slider-aimAssistRadius" min="20" max="140" step="2" value="60" />
+      </label>
+
+      <label class="slider-row">
+        <div class="slider-row__head">
+          <span>Snap Strength</span>
+          <output id="val-aimAssistSnapStrength">55%</output>
+        </div>
+        <input type="range" id="slider-aimAssistSnapStrength" min="0" max="1" step="0.05" value="0.55" />
+      </label>
+
+      <label class="slider-row">
+        <div class="slider-row__head">
+          <span>Slowdown Factor</span>
+          <output id="val-aimAssistSlowdownFactor">0.40&times;</output>
+        </div>
+        <input type="range" id="slider-aimAssistSlowdownFactor" min="0.15" max="1" step="0.05" value="0.4" />
+      </label>
+
+      <hr class="divider" />
+      <label class="slider-row">
+        <div class="slider-row__head">
+          <span>Scroll Base Speed</span>
+          <output id="val-scrollBaseSpeed">180 px/s</output>
+        </div>
+        <input type="range" id="slider-scrollBaseSpeed" min="40" max="500" step="10" value="180" />
+      </label>
+
+      <label class="slider-row">
+        <div class="slider-row__head">
+          <span>Scroll Max Speed</span>
+          <output id="val-scrollMaxSpeed">1100 px/s</output>
+        </div>
+        <input type="range" id="slider-scrollMaxSpeed" min="300" max="2400" step="50" value="1100" />
+      </label>
+
+      <hr class="divider" />
+      <div class="setting-row">
+        <span>Pen Colour</span>
+        <div class="swatches">
+          <button type="button" class="swatch swatch--crimson is-selected" data-pen-color="#ef4444" title="Crimson"></button>
+          <button type="button" class="swatch swatch--sky" data-pen-color="#38bdf8" title="Sky"></button>
+          <button type="button" class="swatch swatch--amber" data-pen-color="#f59e0b" title="Amber"></button>
+          <button type="button" class="swatch swatch--emerald" data-pen-color="#22c55e" title="Emerald"></button>
+          <button type="button" class="swatch swatch--violet" data-pen-color="#a855f7" title="Violet"></button>
+          <button type="button" class="swatch swatch--ink" data-pen-color="#0f172a" title="Ink"></button>
+        </div>
+      </div>
+
+      <label class="slider-row">
+        <div class="slider-row__head">
+          <span>Pen Width</span>
+          <output id="val-annotationWidth">4 px</output>
+        </div>
+        <input type="range" id="slider-annotationWidth" min="1" max="18" step="1" value="4" />
+      </label>
+
+      <label class="slider-row">
+        <div class="slider-row__head">
+          <span>Draw Smoothing</span>
+          <output id="val-drawSmoothing">45%</output>
+        </div>
+        <input type="range" id="slider-drawSmoothing" min="0" max="0.85" step="0.05" value="0.45" />
+      </label>
+
+      <label class="slider-row">
+        <div class="slider-row__head">
+          <span>Real-Mouse Pause</span>
+          <output id="val-realInputPauseMs">5 s</output>
+        </div>
+        <input type="range" id="slider-realInputPauseMs" min="2000" max="15000" step="1000" value="5000" />
+      </label>
+
+      <hr class="divider" />
+      <div class="setting-row">
+        <span>Latency Debug Overlay</span>
+        <label class="mini-switch">
+          <input type="checkbox" id="toggle-showDiagnostics" />
+          <span class="mini-switch__track"><span class="mini-switch__thumb"></span></span>
+        </label>
+      </div>
+
+      <div id="diag-panel" class="diag-panel" hidden>
+        <div class="diag-grid">
+          <div><span>Host / Delegate</span><strong id="diag-host">--</strong></div>
+          <div><span>Detect / Render FPS</span><strong id="diag-fps">0 / 0</strong></div>
+          <div><span>Cam / Detect (ms)</span><strong id="diag-stage-det">--</strong></div>
+          <div><span>Gesture / Smooth (ms)</span><strong id="diag-stage-gest">--</strong></div>
+          <div><span>SW Hop / CS Proc (ms)</span><strong id="diag-stage-sw">--</strong></div>
+          <div><span>Paint / E2E Total (ms)</span><strong id="diag-stage-total">--</strong></div>
+          <div><span>Hands / Input Size</span><strong id="diag-hands">--</strong></div>
+          <div><span>Relayed msg/s (Port)</span><strong id="diag-relay">0/s</strong></div>
+          <div><span>Active Tab</span><strong id="diag-tab">--</strong></div>
+          <div><span>Last Result Age</span><strong id="diag-age">--</strong></div>
+          <div class="diag-grid__full"><span>Last Error</span><strong id="diag-err">none</strong></div>
+        </div>
+      </div>
+    </section>
+
+    <script type="module" src="../popup/popup.js"></script>
+  </body>
+</html>
+

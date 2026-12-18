@@ -17,6 +17,9 @@
       "128": "icons/icon-128.png"
     }
   },
+  "side_panel": {
+    "default_path": "sidepanel/sidepanel.html"
+  },
   "background": {
     "service_worker": "background/service-worker.js",
     "type": "module"
@@ -25,7 +28,9 @@
     "offscreen",
     "storage",
     "scripting",
-    "tabs"
+    "tabs",
+    "sidePanel",
+    "contextMenus"
   ],
   "host_permissions": [
     "http://*/*",
@@ -37,6 +42,12 @@
         "default": "Alt+Shift+A"
       },
       "description": "Toggle Air Mouse tracking ON or OFF"
+    },
+    "open-side-panel": {
+      "suggested_key": {
+        "default": "Alt+Shift+S"
+      },
+      "description": "Open Air Mouse Side Panel controls"
     }
   },
   "content_scripts": [

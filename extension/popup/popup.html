@@ -6,25 +6,30 @@
     <title>Air Mouse</title>
     <link rel="stylesheet" href="./popup.css" />
   </head>
-  <body>
+  <body data-surface="popup">
     <header class="header">
       <div class="header__brand">
         <div class="brand-dot" aria-hidden="true"></div>
         <div>
           <h1>Air Mouse</h1>
-          <span class="shortcut-hint">Shortcut: Alt+Shift+A</span>
+          <span class="shortcut-hint">Toggle: Alt+Shift+A · Panel: Alt+Shift+S</span>
         </div>
       </div>
 
-      <label class="power-switch" aria-label="Toggle Air Mouse ON or OFF">
-        <input type="checkbox" id="power-toggle" />
-        <span class="power-switch__track"><span class="power-switch__thumb"></span></span>
-      </label>
+      <div class="header__right">
+        <button id="open-sidepanel-btn" class="btn btn--ghost btn--xs" type="button" title="Open persistent Side Panel (Alt+Shift+S)">
+          Side Panel
+        </button>
+        <label class="power-switch" aria-label="Toggle Air Mouse ON or OFF">
+          <input type="checkbox" id="power-toggle" />
+          <span class="power-switch__track"><span class="power-switch__thumb"></span></span>
+        </label>
+      </div>
     </header>
 
     <div id="camera-active-bar" class="cam-bar" hidden>
       <span class="cam-bar__dot"></span>
-      <span>Camera active locally (never uploaded)</span>
+      <span>Camera active locally in offscreen worker (never uploaded)</span>
     </div>
 
     <div id="restricted-banner" class="restricted-banner" hidden>
@@ -60,8 +65,8 @@
           <span id="tool-gesture" class="badge badge--tool">--</span>
         </div>
         <div class="telemetry__row">
-          <span class="label">FPS</span>
-          <strong id="fps-text" class="fps-num">0</strong>
+          <span class="label">FPS / E2E</span>
+          <strong id="fps-text" class="fps-num">0 fps · -- ms</strong>
         </div>
       </div>
     </section>
@@ -94,18 +99,26 @@
 
       <label class="slider-row">
         <div class="slider-row__head">
-          <span>Stillness (Min Cutoff)</span>
-          <output id="val-smoothMinCutoff">1.2 Hz</output>
+          <span>Smoothing Stillness (Min Cutoff)</span>
+          <output id="val-smoothMinCutoff">0.7 Hz</output>
         </div>
-        <input type="range" id="slider-smoothMinCutoff" min="0.2" max="5.0" step="0.1" value="1.2" />
+        <input type="range" id="slider-smoothMinCutoff" min="0.2" max="3.0" step="0.1" value="0.7" />
       </label>
 
       <label class="slider-row">
         <div class="slider-row__head">
-          <span>Fast Speed (Beta)</span>
-          <output id="val-smoothBeta">8.0</output>
+          <span>Fast Responsiveness (Beta)</span>
+          <output id="val-smoothBeta">25.0</output>
         </div>
-        <input type="range" id="slider-smoothBeta" min="0" max="25" step="0.5" value="8.0" />
+        <input type="range" id="slider-smoothBeta" min="0" max="60" step="1" value="25" />
+      </label>
+
+      <label class="slider-row">
+        <div class="slider-row__head">
+          <span>Velocity Prediction Lead</span>
+          <output id="val-predictionMs">28 ms</output>
+        </div>
+        <input type="range" id="slider-predictionMs" min="0" max="80" step="2" value="28" />
       </label>
 
       <hr class="divider" />
@@ -168,12 +181,12 @@
       <div class="setting-row">
         <span>Pen Colour</span>
         <div class="swatches">
-          <button type="button" class="swatch is-selected" data-pen-color="#ef4444" style="--c:#ef4444" title="Crimson"></button>
-          <button type="button" class="swatch" data-pen-color="#38bdf8" style="--c:#38bdf8" title="Sky"></button>
-          <button type="button" class="swatch" data-pen-color="#f59e0b" style="--c:#f59e0b" title="Amber"></button>
-          <button type="button" class="swatch" data-pen-color="#22c55e" style="--c:#22c55e" title="Emerald"></button>
-          <button type="button" class="swatch" data-pen-color="#a855f7" style="--c:#a855f7" title="Violet"></button>
-          <button type="button" class="swatch" data-pen-color="#0f172a" style="--c:#0f172a" title="Ink"></button>
+          <button type="button" class="swatch swatch--crimson is-selected" data-pen-color="#ef4444" title="Crimson"></button>
+          <button type="button" class="swatch swatch--sky" data-pen-color="#38bdf8" title="Sky"></button>
+          <button type="button" class="swatch swatch--amber" data-pen-color="#f59e0b" title="Amber"></button>
+          <button type="button" class="swatch swatch--emerald" data-pen-color="#22c55e" title="Emerald"></button>
+          <button type="button" class="swatch swatch--violet" data-pen-color="#a855f7" title="Violet"></button>
+          <button type="button" class="swatch swatch--ink" data-pen-color="#0f172a" title="Ink"></button>
         </div>
       </div>
 
@@ -195,7 +208,7 @@
 
       <label class="slider-row">
         <div class="slider-row__head">
-          <span>Real-Input Pause (Esc / Mouse)</span>
+          <span>Real-Mouse Pause</span>
           <output id="val-realInputPauseMs">5 s</output>
         </div>
         <input type="range" id="slider-realInputPauseMs" min="2000" max="15000" step="1000" value="5000" />
@@ -203,15 +216,7 @@
 
       <hr class="divider" />
       <div class="setting-row">
-        <span>Tracker Host</span>
-        <div class="segmented" role="group" aria-label="Tracker host mode">
-          <button type="button" class="seg-btn is-selected" data-host-mode="auto">Auto</button>
-          <button type="button" class="seg-btn" data-host-mode="window">Popup Win</button>
-        </div>
-      </div>
-
-      <div class="setting-row">
-        <span>Debug Diagnostics</span>
+        <span>Latency Debug Overlay</span>
         <label class="mini-switch">
           <input type="checkbox" id="toggle-showDiagnostics" />
           <span class="mini-switch__track"><span class="mini-switch__thumb"></span></span>
@@ -220,18 +225,17 @@
 
       <div id="diag-panel" class="diag-panel" hidden>
         <div class="diag-grid">
-          <div><span>Host / Driver</span><strong id="diag-host">--</strong></div>
-          <div><span>Loop / Detect FPS</span><strong id="diag-fps">0 / 0</strong></div>
-          <div><span>video.readyState</span><strong id="diag-ready">--</strong></div>
-          <div><span>Track State</span><strong id="diag-track">--</strong></div>
-          <div><span>Last Result Age</span><strong id="diag-age">--</strong></div>
-          <div><span>Relayed msg/s</span><strong id="diag-relay">0/s</strong></div>
-          <div><span>SW rx / fail</span><strong id="diag-sw">0 / 0</strong></div>
-          <div><span>Norm (x, y)</span><strong id="diag-norm">--</strong></div>
+          <div><span>Host / Delegate</span><strong id="diag-host">--</strong></div>
+          <div><span>Detect / Render FPS</span><strong id="diag-fps">0 / 0</strong></div>
+          <div><span>Cam / Detect (ms)</span><strong id="diag-stage-det">--</strong></div>
+          <div><span>Gesture / Smooth (ms)</span><strong id="diag-stage-gest">--</strong></div>
+          <div><span>SW Hop / CS Proc (ms)</span><strong id="diag-stage-sw">--</strong></div>
+          <div><span>Paint / E2E Total (ms)</span><strong id="diag-stage-total">--</strong></div>
+          <div><span>Hands / Input Size</span><strong id="diag-hands">--</strong></div>
+          <div><span>Relayed msg/s (Port)</span><strong id="diag-relay">0/s</strong></div>
           <div><span>Active Tab</span><strong id="diag-tab">--</strong></div>
-          <div><span>Init Count</span><strong id="diag-init">0</strong></div>
-          <div><span>Init Reason</span><strong id="diag-reason">--</strong></div>
-          <div style="grid-column: 1 / -1"><span>Last SW Error</span><strong id="diag-err">none</strong></div>
+          <div><span>Last Result Age</span><strong id="diag-age">--</strong></div>
+          <div class="diag-grid__full"><span>Last Error</span><strong id="diag-err">none</strong></div>
         </div>
       </div>
     </section>
@@ -239,4 +243,3 @@
     <script type="module" src="./popup.js"></script>
   </body>
 </html>
-

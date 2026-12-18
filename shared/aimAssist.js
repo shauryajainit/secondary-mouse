@@ -17,20 +17,27 @@ export const DEFAULT_AIM_ASSIST_CONFIG = Object.freeze({
   aimAssistSlowdownMargin: 12,
   aimAssistHysteresis: 1.5,
   aimAssistFastSpeedThreshold: 650,
-  aimAssistScanIntervalMs: 200,
+  aimAssistScanIntervalMs: 1200,
 });
 
 const ASSIST_STYLE_ID = 'air-mouse-aim-assist-styles';
+const MAX_CACHED_TARGETS = 250;
+const MUTATION_DEBOUNCE_MS = 250;
+const VIEWPORT_DEBOUNCE_MS = 150;
 
 const INTERACTIVE_SELECTOR = [
   'button',
   'a[href]',
-  'input',
+  'input:not([type="hidden"])',
   'select',
   'textarea',
   '[role="button"]',
+  '[role="link"]',
+  '[role="tab"]',
+  '[role="menuitem"]',
   '[onclick]',
-  'label',
+  'summary',
+  'label[for]',
 ].join(',');
 
 function ensureAssistStyles() {
@@ -78,22 +85,49 @@ export class AimAssist {
 
     this._mutationObserver = null;
     this._scanTimer = null;
+    this._debounceTimer = null;
+    this._idleHandle = null;
     this._onViewportChange = () => {
-      if (!this.suspended) this.dirty = true;
+      if (!this.suspended) this._scheduleRefresh(VIEWPORT_DEBOUNCE_MS);
     };
 
     ensureAssistStyles();
     this._startWatchers();
   }
 
+  _scheduleRefresh(delayMs = MUTATION_DEBOUNCE_MS) {
+    if (this.suspended || typeof window === 'undefined') return;
+    this.dirty = true;
+    if (this._debounceTimer !== null) return;
+    this._debounceTimer = window.setTimeout(() => {
+      this._debounceTimer = null;
+      if (this.suspended || !this.dirty) return;
+      if (typeof window.requestIdleCallback === 'function') {
+        if (this._idleHandle !== null) return;
+        this._idleHandle = window.requestIdleCallback(
+          () => {
+            this._idleHandle = null;
+            if (!this.suspended) this.refreshTargets();
+          },
+          { timeout: 250 }
+        );
+      } else {
+        this.refreshTargets();
+      }
+    }, delayMs);
+  }
+
   _startWatchers() {
     if (typeof window === 'undefined' || typeof document === 'undefined') return;
 
-    const intervalMs =
-      this.config.aimAssistScanIntervalMs ?? DEFAULT_AIM_ASSIST_CONFIG.aimAssistScanIntervalMs;
+    const intervalMs = Math.max(
+      400,
+      this.config.aimAssistScanIntervalMs ?? DEFAULT_AIM_ASSIST_CONFIG.aimAssistScanIntervalMs
+    );
 
+    // Periodic background refresh (never blocks cursor frames)
     this._scanTimer = window.setInterval(() => {
-      if (!this.suspended) this.dirty = true;
+      if (!this.suspended) this._scheduleRefresh(0);
     }, intervalMs);
 
     window.addEventListener('scroll', this._onViewportChange, { passive: true, capture: true });
@@ -118,7 +152,7 @@ export class AimAssist {
           ) {
             continue;
           }
-          this.dirty = true;
+          this._scheduleRefresh(MUTATION_DEBOUNCE_MS);
           break;
         }
       });
@@ -130,6 +164,9 @@ export class AimAssist {
         attributeFilter: ['class', 'style', 'hidden', 'disabled', 'aria-disabled'],
       });
     }
+
+    // Initial async cache population
+    this._scheduleRefresh(50);
   }
 
   destroy() {
@@ -137,6 +174,14 @@ export class AimAssist {
     if (this._scanTimer !== null) {
       clearInterval(this._scanTimer);
       this._scanTimer = null;
+    }
+    if (this._debounceTimer !== null) {
+      clearTimeout(this._debounceTimer);
+      this._debounceTimer = null;
+    }
+    if (this._idleHandle !== null && typeof window !== 'undefined' && typeof window.cancelIdleCallback === 'function') {
+      window.cancelIdleCallback(this._idleHandle);
+      this._idleHandle = null;
     }
     if (this._mutationObserver) {
       this._mutationObserver.disconnect();
@@ -155,7 +200,7 @@ export class AimAssist {
     if (next) {
       this.reset();
     } else {
-      this.dirty = true;
+      this._scheduleRefresh(50);
     }
   }
 
@@ -174,53 +219,38 @@ export class AimAssist {
 
     const vw = window.innerWidth;
     const vh = window.innerHeight;
-    const seen = new Set();
     const candidates = [];
 
-    const considerElement = (el, requirePointerCheck = false) => {
-      if (!el || seen.has(el)) return;
-      if (el.id === 'air-mouse-extension-root') return;
-      if (el.closest?.('.air-mouse-cursor, #air-mouse-extension-root')) return;
-      if (el.disabled === true) return;
-      if (el.getAttribute?.('aria-disabled') === 'true') return;
-      if (el.getAttribute?.('aria-hidden') === 'true') return;
+    // Query ONLY semantic interactive elements (never scan all divs/spans)
+    const nodes = document.querySelectorAll(INTERACTIVE_SELECTOR);
+    for (let i = 0; i < nodes.length && candidates.length < MAX_CACHED_TARGETS; i++) {
+      const el = nodes[i];
+      if (!el || el.id === 'air-mouse-extension-root') continue;
+      if (el.disabled === true) continue;
+      if (el.getAttribute?.('aria-disabled') === 'true') continue;
+      if (el.getAttribute?.('aria-hidden') === 'true') continue;
 
       const rect = el.getBoundingClientRect();
-      if (rect.width < 4 || rect.height < 4) return;
-      if (rect.right <= 0 || rect.left >= vw || rect.bottom <= 0 || rect.top >= vh) return;
-      if (rect.width > vw * 0.65 && rect.height > vh * 0.45) return;
+      if (rect.width < 4 || rect.height < 4) continue;
+      if (rect.right <= 0 || rect.left >= vw || rect.bottom <= 0 || rect.top >= vh) continue;
+      if (rect.width > vw * 0.65 && rect.height > vh * 0.45) continue;
 
       const style = window.getComputedStyle(el);
       if (
         style.display === 'none' ||
         style.visibility === 'hidden' ||
         style.pointerEvents === 'none' ||
-        parseFloat(style.opacity) === 0
+        style.opacity === '0'
       ) {
-        return;
+        continue;
       }
 
-      if (requirePointerCheck && style.cursor !== 'pointer') return;
-
-      seen.add(el);
       candidates.push({
         el,
         rect,
         cx: rect.left + rect.width / 2,
         cy: rect.top + rect.height / 2,
       });
-    };
-
-    document.querySelectorAll(INTERACTIVE_SELECTOR).forEach((el) => considerElement(el, false));
-
-    const allEls = document.body
-      ? document.body.querySelectorAll('div, span, li, article, section, a')
-      : [];
-    for (const el of allEls) {
-      if (seen.has(el)) continue;
-      if (el.parentElement && seen.has(el.parentElement)) continue;
-      if (el.closest?.('button, a[href], label, [role="button"]')) continue;
-      considerElement(el, true);
     }
 
     this.targets = candidates;
@@ -285,10 +315,10 @@ export class AimAssist {
       };
     }
 
-    const scanInterval =
-      this.config.aimAssistScanIntervalMs ?? DEFAULT_AIM_ASSIST_CONFIG.aimAssistScanIntervalMs;
-    if (this.dirty || timestampMs - this.lastScanTime >= scanInterval) {
-      this.refreshTargets(timestampMs);
+    // Never scan DOM synchronously on cursor frames! Targets are refreshed on a
+    // background timer & debounced MutationObserver; if still dirty, schedule async.
+    if (this.dirty) {
+      this._scheduleRefresh(80);
     }
 
     if (this.assistedX === null || this.assistedY === null) {

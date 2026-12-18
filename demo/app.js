@@ -183,6 +183,7 @@ function updateAnnotationUI() {
 const annotator = new AnnotationOverlay({
   config,
   onModeChange: (active) => {
+    tracker?.setNumHands?.(active ? 2 : 1);
     cursor.setAnnotationState({
       active,
       tool: annotator.tool,
@@ -437,6 +438,10 @@ const sliderBindings = [
   {
     key: 'smoothBeta',
     format: (v) => v.toFixed(1),
+  },
+  {
+    key: 'predictionMs',
+    format: (v) => `${Math.round(v)} ms`,
   },
   {
     key: 'fingerExtensionMargin',

@@ -1,20 +1,16 @@
 /**
- * extension/offscreen/offscreen.js — Persistent hand-tracking host.
+ * extension/offscreen/offscreen.js — Low-latency offscreen hand-tracking host.
  *
- * Runs identically in EITHER:
- *   1. Hidden chrome.offscreen document (default), OR
- *   2. Dedicated 320x240 unfocused extension popup window (?mode=window) fallback
- *      if Chrome throttles hidden offscreen video decoding.
- *
- * Key guarantees:
- * - Unthrottled loop: video.requestVideoFrameCallback + Dedicated Web Worker timer
- *   (fallback: setInterval ~30 fps) with strictly increasing detectForVideo timestamps.
- * - Persistent chrome.runtime.connect port ('air-mouse-tracker') + 20 s heartbeat
- *   with automatic reconnect so the MV3 service worker stays alive while tracking.
- * - Single-init guarantee: camera & HandLandmarker are created ONCE per host page
- *   (guarded against duplicate starts), logging every (re)init and its reason.
- * - 2-second watchdog: restarts camera + landmarker if no detection arrives for 2 s,
- *   and escalates TRACKER_THROTTLED if the hidden offscreen doc remains stalled.
+ * Key optimizations:
+ * - Runs strictly in the hidden chrome.offscreen document (never spawns a visible
+ *   popup window that steals focus or blocks Chrome's UI thread).
+ * - Starts with numHands = 1 (switches dynamically to 2 only when annotation mode is active).
+ * - Downscales 640x480@30 camera frames to 320x240 before MediaPipe inference and
+ *   uses non-queuing frame skipping + cooperative UI yield so toolbar popups open instantly.
+ * - Re-tuned One Euro filter + velocity-based prediction to cancel pipeline lag.
+ * - Sends ONE tiny flat packet per frame over persistent port ('air-mouse-tracker'),
+ *   skipping unchanged frames and omitting landmarks & preview images unless popup/sidepanel is open.
+ * - Measures exact per-stage latency (cam, detect, gesture, smooth) for the debug overlay.
  */
 
 import { HandTracker } from '../shared/handTracker.js';
@@ -23,24 +19,25 @@ import {
   GestureStabilizer,
   LANDMARK,
   classifyGesture,
+  gestureToId,
 } from '../shared/gestures.js';
-import { OneEuroFilter, mapCameraPointToNorm } from '../shared/cursor.js';
+import {
+  OneEuroFilter,
+  applyVelocityPrediction,
+  mapCameraPointToNorm,
+} from '../shared/cursor.js';
 import { DEFAULT_CONFIG } from '../shared/config.js';
 
-const HOST_MODE = new URLSearchParams(window.location.search).get('mode') === 'window'
-  ? 'window'
-  : 'offscreen';
-
 const HEARTBEAT_INTERVAL_MS = 20_000;
-const WATCHDOG_TIMEOUT_MS = 2_000;
+const WATCHDOG_TIMEOUT_MS = 2_500;
 const WATCHDOG_CHECK_MS = 500;
 const DIAGNOSTICS_INTERVAL_MS = 1_000;
+const PREVIEW_INTERVAL_MS = 100; // ~10 fps only while popup/sidepanel is open
+const KEEPALIVE_FRAME_MS = 500;
 
 const videoEl = document.getElementById('webcam-video');
-const overlayCanvas = document.getElementById('overlay-canvas');
 const previewCanvas = document.getElementById('preview-canvas');
-const previewCtx = previewCanvas.getContext('2d');
-const hudTextEl = document.getElementById('hud-text');
+const previewCtx = previewCanvas.getContext('2d', { alpha: false });
 
 const config = { ...DEFAULT_CONFIG };
 const pointerStabilizer = new GestureStabilizer(config);
@@ -58,8 +55,22 @@ let previewEnabled = false;
 let lastPreviewSentMs = 0;
 let lastNormX = 0.5;
 let lastNormY = 0.5;
+let lastMappedX = 0.5;
+let lastMappedY = 0.5;
 let lastPointerGesture = 'NO_HAND';
 let hadPointerHand = false;
+
+// Change-detection state (skip sending when nothing changed!)
+let lastSentKey = null;
+let lastSentEpochMs = 0;
+
+// Per-stage latency EWMA (ms)
+let emaCamMs = 0;
+let emaDetectMs = 0;
+let emaGestureMs = 0;
+let emaSmoothMs = 0;
+const EMA_ALPHA = 0.2;
+
 let offscreenDetectionsWindow = 0;
 let offscreenDetectionsPerSec = 0;
 let offscreenDetWindowStartMs = performance.now();
@@ -69,8 +80,14 @@ let maintWorker = null;
 let lastHeartbeatSentMs = 0;
 let lastDiagSentMs = 0;
 let watchdogRestarting = false;
-let consecutiveStalls = 0;
-let throttledEscalated = false;
+
+function ema(prev, sample) {
+  return prev === 0 ? sample : prev * (1 - EMA_ALPHA) + sample * EMA_ALPHA;
+}
+
+function quant4(v) {
+  return Math.round(v * 10000) / 10000;
+}
 
 function postToSW(msg) {
   if (!trackerPort) return false;
@@ -92,7 +109,7 @@ function connectPort() {
 
     port.postMessage({
       type: 'TRACKER_HELLO',
-      hostMode: HOST_MODE,
+      hostMode: 'offscreen',
       running: tracker.running,
       initCount: tracker.initCount,
     });
@@ -103,11 +120,8 @@ function connectPort() {
 
     port.onDisconnect.addListener(() => {
       trackerPort = null;
-      if (wantRunning || HOST_MODE === 'window') {
+      if (wantRunning) {
         portReconnects += 1;
-        console.info(
-          `[Air Mouse Tracker] Port disconnected (#${portReconnects}); reconnecting in ${reconnectDelayMs}ms`
-        );
         scheduleReconnect();
       }
     });
@@ -128,7 +142,7 @@ function scheduleReconnect() {
 
 const tracker = new HandTracker({
   videoElement: videoEl,
-  canvasElement: HOST_MODE === 'window' ? overlayCanvas : null,
+  canvasElement: null, // Never draw overlay onto a DOM canvas in offscreen
   config,
   visionBundleUrl: chrome.runtime.getURL('vendor/mediapipe/vision_bundle.mjs'),
   wasmBaseUrl: chrome.runtime.getURL('vendor/mediapipe/wasm'),
@@ -136,30 +150,26 @@ const tracker = new HandTracker({
   loopMode: 'video',
   timerWorkerUrl: chrome.runtime.getURL('offscreen/timer-worker.js'),
   targetFps: 30,
+  initialNumHands: 1,
+  detectWidth: 320,
+  detectHeight: 240,
+  minYieldMs: 4,
   onInitLog: (entry) => {
-    postToSW({ type: 'TRACKER_INIT_LOG', hostMode: HOST_MODE, ...entry });
+    postToSW({ type: 'TRACKER_INIT_LOG', hostMode: 'offscreen', ...entry });
   },
   onStatus: ({ state, message }) => {
-    if (hudTextEl) {
-      hudTextEl.textContent =
-        state === 'running' ? `Air Mouse (${HOST_MODE}) — Active` : `Air Mouse — ${message}`;
-    }
-    postToSW({ type: 'OFFSCREEN_STATUS', hostMode: HOST_MODE, state, message });
+    postToSW({ type: 'OFFSCREEN_STATUS', hostMode: 'offscreen', state, message });
   },
   onError: (err) => {
     wantRunning = false;
-    if (hudTextEl) hudTextEl.textContent = err.message || 'Camera error';
     postToSW({
       type: 'OFFSCREEN_ERROR',
-      hostMode: HOST_MODE,
+      hostMode: 'offscreen',
       code: err.code || 'UNKNOWN_ERROR',
       message: err.message || 'Camera tracker error',
     });
   },
-  onResults: ({ pointerHand, toolHand, fps, timestampMs }) => {
-    consecutiveStalls = 0;
-    throttledEscalated = false;
-
+  onResults: ({ pointerHand, toolHand, fps, timestampMs, timings }) => {
     offscreenDetectionsWindow += 1;
     const detElapsed = timestampMs - offscreenDetWindowStartMs;
     if (detElapsed >= 1000) {
@@ -168,25 +178,56 @@ const tracker = new HandTracker({
       offscreenDetWindowStartMs = timestampMs;
     }
 
-    // 1. Pointer hand classification + stabilization + aim-assist-independent smoothing
-    let pointerPayload = { present: false };
-    if (pointerHand?.landmarks) {
-      const tip = pointerHand.landmarks[LANDMARK.INDEX_TIP];
-      const { gesture: rawGesture, fingers, extendedCount } = classifyGesture(
-        pointerHand.landmarks,
-        config
-      );
-      const stable = pointerStabilizer.update(rawGesture);
-      lastPointerGesture = stable.gesture;
+    // --- Stage 3: Gesture classification ---
+    const gStart = performance.now();
+    let pointerPresent = false;
+    let pointerGesture = GESTURES.IDLE;
+    let pointerRawGesture = GESTURES.IDLE;
+    let pointerChanged = false;
+    let tip = null;
 
+    if (pointerHand?.landmarks) {
+      pointerPresent = true;
+      tip = pointerHand.landmarks[LANDMARK.INDEX_TIP];
+      const classified = classifyGesture(pointerHand.landmarks, config);
+      pointerRawGesture = classified.gesture;
+      const stable = pointerStabilizer.update(pointerRawGesture);
+      pointerGesture = stable.gesture;
+      pointerChanged = stable.changed;
+      lastPointerGesture = pointerGesture;
+    } else {
+      pointerStabilizer.reset();
+      hadPointerHand = false;
+      lastPointerGesture = 'NO_HAND';
+    }
+
+    let toolPresent = false;
+    let toolGesture = GESTURES.IDLE;
+    if (toolHand?.landmarks) {
+      toolPresent = true;
+      const classifiedTool = classifyGesture(toolHand.landmarks, config);
+      const stableTool = toolStabilizer.update(classifiedTool.gesture);
+      toolGesture = stableTool.gesture;
+    } else {
+      toolStabilizer.reset();
+    }
+    const gEnd = performance.now();
+    const gestureMs = gEnd - gStart;
+
+    // --- Stage 4: Smoothing (One Euro) + Velocity-Based Prediction ---
+    const sStart = gEnd;
+    if (pointerPresent && tip) {
       const mapped = mapCameraPointToNorm(tip.x, tip.y, config.activeRegionMargin);
-      if (!hadPointerHand || (stable.changed && stable.gesture === GESTURES.POINT)) {
+      lastMappedX = mapped.x;
+      lastMappedY = mapped.y;
+
+      if (!hadPointerHand || (pointerChanged && pointerGesture === GESTURES.POINT)) {
         filterX.reset(mapped.x, timestampMs);
         filterY.reset(mapped.y, timestampMs);
       }
       hadPointerHand = true;
 
-      if (stable.gesture === GESTURES.POINT && rawGesture === GESTURES.POINT) {
+      if (pointerGesture === GESTURES.POINT && pointerRawGesture === GESTURES.POINT) {
         const fx = filterX.filter(
           mapped.x,
           timestampMs,
@@ -201,82 +242,98 @@ const tracker = new HandTracker({
           config.smoothBeta,
           config.smoothDCutoff
         );
-        if (Number.isFinite(fx)) lastNormX = Math.min(1, Math.max(0, fx));
-        if (Number.isFinite(fy)) lastNormY = Math.min(1, Math.max(0, fy));
+        const px = applyVelocityPrediction(fx, filterX.getVelocity(), config.predictionMs);
+        const py = applyVelocityPrediction(fy, filterY.getVelocity(), config.predictionMs);
+        if (Number.isFinite(px)) lastNormX = px;
+        if (Number.isFinite(py)) lastNormY = py;
+      }
+    }
+    const smoothMs = performance.now() - sStart;
+
+    const camMs = timings?.camMs ?? 0;
+    const detectMs = timings?.detectMs ?? 0;
+    emaCamMs = ema(emaCamMs, camMs);
+    emaDetectMs = ema(emaDetectMs, detectMs);
+    emaGestureMs = ema(emaGestureMs, gestureMs);
+    emaSmoothMs = ema(emaSmoothMs, smoothMs);
+
+    // --- Stage 5: Compact change-filtered wire packet over persistent port ---
+    const qx = quant4(lastNormX);
+    const qy = quant4(lastNormY);
+    const gId = pointerPresent ? gestureToId(pointerGesture) : -1;
+    const rgId = pointerPresent ? gestureToId(pointerRawGesture) : -1;
+    const tgId = toolPresent ? gestureToId(toolGesture) : -1;
+    const isHold = pointerPresent && pointerGesture === GESTURES.HOLD;
+    const qrx = isHold ? quant4(lastMappedX) : 0;
+    const qry = isHold ? quant4(lastMappedY) : 0;
+
+    // Skip sending when nothing meaningful changed (with periodic keepalive while active)
+    const nowEpoch = Date.now();
+    const stateKey = isHold
+      ? `${gId}|${rgId}|${pointerChanged ? 1 : 0}|${qx}|${qy}|${qrx}|${qry}|${tgId}`
+      : `${gId}|${rgId}|${pointerChanged ? 1 : 0}|${qx}|${qy}|${tgId}`;
+
+    const shouldSend =
+      stateKey !== lastSentKey ||
+      pointerChanged ||
+      (pointerPresent && nowEpoch - lastSentEpochMs >= KEEPALIVE_FRAME_MS) ||
+      (config.showDiagnostics && nowEpoch - lastSentEpochMs >= 250);
+
+    if (shouldSend) {
+      lastSentKey = stateKey;
+      lastSentEpochMs = nowEpoch;
+
+      // Tiny flat packet: no landmarks, no finger objects, no preview images
+      const msg = {
+        t: 'F',
+        x: qx,
+        y: qy,
+        g: gId,
+        rg: rgId,
+        gc: pointerChanged ? 1 : 0,
+        ts: nowEpoch,
+      };
+      if (isHold) {
+        msg.rx = qrx;
+        msg.ry = qry;
+      }
+      if (toolPresent) {
+        msg.tg = tgId;
+      }
+      if (config.showDiagnostics || previewEnabled) {
+        msg.cap = timings?.captureEpochMs ?? nowEpoch;
+        msg.fps = fps;
+        msg.st = [
+          Math.round(camMs * 10) / 10,
+          Math.round(detectMs * 10) / 10,
+          Math.round(gestureMs * 10) / 10,
+          Math.round(smoothMs * 10) / 10,
+        ];
       }
 
-      pointerPayload = {
-        present: true,
-        handedness: pointerHand.handedness,
-        gesture: stable.gesture,
-        rawGesture,
-        changed: stable.changed,
-        pendingFrames: stable.pendingFrames,
-        requiredFrames: stable.requiredFrames,
-        tip: { x: tip.x, y: tip.y },
-        normX: lastNormX,
-        normY: lastNormY,
-        fingers,
-        extendedCount,
-      };
-    } else {
-      pointerStabilizer.reset();
-      hadPointerHand = false;
-      lastPointerGesture = 'NO_HAND';
+      postToSW(msg);
     }
 
-    // 2. Tool hand classification + independent debouncing
-    let toolPayload = { present: false };
-    if (toolHand?.landmarks) {
-      const { gesture: rawTool, fingers: toolFingers, extendedCount: toolCount } = classifyGesture(
-        toolHand.landmarks,
-        config
-      );
-      const stableTool = toolStabilizer.update(rawTool);
-      toolPayload = {
-        present: true,
-        handedness: toolHand.handedness,
-        gesture: stableTool.gesture,
-        rawGesture: rawTool,
-        changed: stableTool.changed,
-        fingers: toolFingers,
-        extendedCount: toolCount,
-      };
-    } else {
-      toolStabilizer.reset();
-    }
-
-    // 3. Send compact per-frame packet over the persistent port
-    postToSW({
-      type: 'AIR_MOUSE_FRAME',
-      payload: {
-        ts: timestampMs,
-        fps,
-        pointer: pointerPayload,
-        tool: toolPayload,
-      },
-    });
-
-    if (hudTextEl) {
-      const pGest = pointerPayload.present ? pointerPayload.gesture : 'NO HAND';
-      hudTextEl.textContent = `${pGest} · ${fps} fps`;
-    }
-
-    // 4. Stream mirrored preview snapshot ONLY while toolbar popup is open (~15 fps)
-    if (previewEnabled && timestampMs - lastPreviewSentMs >= 66) {
+    // Stream mirrored preview snapshot ONLY while toolbar popup or side panel is open (~10 fps)
+    if (previewEnabled && timestampMs - lastPreviewSentMs >= PREVIEW_INTERVAL_MS) {
       lastPreviewSentMs = timestampMs;
-      sendPreviewSnapshot(pointerHand, toolHand, fps, pointerPayload, toolPayload);
+      sendPreviewSnapshot(
+        pointerHand,
+        toolHand,
+        fps,
+        pointerPresent ? pointerGesture : 'NO HAND',
+        toolPresent ? toolGesture : '--'
+      );
     }
   },
 });
 
-function sendPreviewSnapshot(pointerHand, toolHand, fps, pointerPayload, toolPayload) {
+function sendPreviewSnapshot(pointerHand, toolHand, fps, pointerGesture, toolGesture) {
   if (!previewCtx || videoEl.readyState < HTMLMediaElement.HAVE_CURRENT_DATA) return;
   const w = previewCanvas.width;
   const h = previewCanvas.height;
 
   previewCtx.save();
-  previewCtx.clearRect(0, 0, w, h);
   previewCtx.translate(w, 0);
   previewCtx.scale(-1, 1);
   previewCtx.drawImage(videoEl, 0, 0, w, h);
@@ -298,17 +355,17 @@ function sendPreviewSnapshot(pointerHand, toolHand, fps, pointerPayload, toolPay
   }
   previewCtx.restore();
 
-  const dataUrl = previewCanvas.toDataURL('image/jpeg', 0.55);
+  const dataUrl = previewCanvas.toDataURL('image/jpeg', 0.45);
   postToSW({
     type: 'OFFSCREEN_PREVIEW_FRAME',
     dataUrl,
     fps,
-    pointer: pointerPayload,
-    tool: toolPayload,
+    pointerGesture,
+    toolGesture,
   });
 }
 
-// --- Unthrottled Maintenance Worker (20s heartbeat, 2s watchdog, 1s diagnostics) ---
+// --- Unthrottled Maintenance Worker (20s heartbeat, 2.5s watchdog, 1s diagnostics) ---
 
 function startMaintenanceWorker() {
   if (maintWorker) return;
@@ -330,41 +387,40 @@ function startMaintenanceWorker() {
 async function onMaintenanceTick() {
   const now = performance.now();
 
-  // 1. 20-second heartbeat to keep MV3 service worker awake while tracking is ON
   if (wantRunning && now - lastHeartbeatSentMs >= HEARTBEAT_INTERVAL_MS) {
     lastHeartbeatSentMs = now;
-    if (!postToSW({ type: 'HEARTBEAT', hostMode: HOST_MODE, ts: Date.now() })) {
+    if (!postToSW({ type: 'HEARTBEAT', hostMode: 'offscreen', ts: Date.now() })) {
       connectPort();
     }
   }
 
-  // 2. Diagnostics broadcast (every 1s when debug flag or popup preview is active)
   if (now - offscreenDetWindowStartMs > 1500) {
     offscreenDetectionsPerSec = 0;
   }
+
   const diag = {
-    hostMode: HOST_MODE,
+    hostMode: 'offscreen',
     portConnected: Boolean(trackerPort),
     portReconnects,
-    consecutiveStalls,
     detectionsPerSec: offscreenDetectionsPerSec,
     currentGesture: lastPointerGesture,
     normX: Number(lastNormX.toFixed(3)),
     normY: Number(lastNormY.toFixed(3)),
+    stages: {
+      camMs: Number(emaCamMs.toFixed(1)),
+      detectMs: Number(emaDetectMs.toFixed(1)),
+      gestureMs: Number(emaGestureMs.toFixed(2)),
+      smoothMs: Number(emaSmoothMs.toFixed(2)),
+    },
     ...tracker.getDiagnostics(),
   };
 
   if ((config.showDiagnostics || previewEnabled) && now - lastDiagSentMs >= DIAGNOSTICS_INTERVAL_MS) {
     lastDiagSentMs = now;
     postToSW({ type: 'TRACKER_DIAGNOSTICS', diagnostics: diag });
-    if (config.showDiagnostics) {
-      console.info(
-        `[Air Mouse Offscreen] det=${diag.detectionsPerSec}/s | gesture=${diag.currentGesture} | norm=(${diag.normX}, ${diag.normY}) | loop=${diag.loopFps}fps | ready=${diag.videoReadyState} | track=${diag.trackState}`
-      );
-    }
   }
 
-  // 3. 2-second watchdog: if camera is running and no detection result arrived for >= 2s
+  // Watchdog: cleanly restart stream inside offscreen if camera truly stalls (never opens popup window)
   if (
     wantRunning &&
     tracker.running &&
@@ -372,23 +428,6 @@ async function onMaintenanceTick() {
     !watchdogRestarting &&
     diag.lastResultAgeMs >= WATCHDOG_TIMEOUT_MS
   ) {
-    consecutiveStalls += 1;
-    console.warn(
-      `[Air Mouse Watchdog] Stalled ${diag.lastResultAgeMs}ms (stall #${consecutiveStalls}, host=${HOST_MODE}, readyState=${diag.videoReadyState}, track=${diag.trackState})`
-    );
-
-    // If we are in a hidden offscreen doc and stalled even after restarting once,
-    // escalate to the service worker so it can switch to the 320x240 popup window host.
-    if (HOST_MODE === 'offscreen' && consecutiveStalls >= 2 && !throttledEscalated) {
-      throttledEscalated = true;
-      postToSW({
-        type: 'TRACKER_THROTTLED',
-        reason: `offscreen-stalled-${diag.lastResultAgeMs}ms`,
-        diagnostics: diag,
-      });
-      return;
-    }
-
     watchdogRestarting = true;
     try {
       await tracker.restart(`watchdog-no-result-${diag.lastResultAgeMs}ms`);
@@ -408,19 +447,23 @@ async function handleCommand(message) {
       if (typeof message.previewEnabled === 'boolean') {
         previewEnabled = message.previewEnabled;
       }
+      if (typeof message.numHands === 'number') {
+        tracker.numHands = message.numHands === 2 ? 2 : 1;
+      }
       wantRunning = true;
-      consecutiveStalls = 0;
-      throttledEscalated = false;
+      lastSentKey = null;
       startMaintenanceWorker();
-      // Guard: only start if not already running or starting!
       if (!tracker.running && !tracker.starting) {
         await tracker.start(message.reason || 'start-command');
+      } else if (typeof message.numHands === 'number') {
+        await tracker.setNumHands(message.numHands);
       }
       break;
     }
     case 'OFFSCREEN_STOP': {
       wantRunning = false;
       previewEnabled = false;
+      lastSentKey = null;
       tracker.stop();
       pointerStabilizer.reset();
       toolStabilizer.reset();
@@ -435,6 +478,10 @@ async function handleCommand(message) {
       previewEnabled = Boolean(message.enabled);
       break;
     }
+    case 'OFFSCREEN_SET_NUM_HANDS': {
+      await tracker.setNumHands(message.numHands === 2 ? 2 : 1);
+      break;
+    }
     case 'HEARTBEAT_ACK':
       break;
     default:
@@ -442,7 +489,6 @@ async function handleCommand(message) {
   }
 }
 
-// Also support one-shot messages as a bootstrap fallback before port connects
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   if (!message || message.target !== 'offscreen') return false;
   (async () => {
@@ -466,6 +512,5 @@ window.addEventListener('pagehide', () => {
   tracker.destroy();
 });
 
-// Connect persistent port immediately on load
 connectPort();
 startMaintenanceWorker();

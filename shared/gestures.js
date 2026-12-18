@@ -19,6 +19,32 @@ export const GESTURES = Object.freeze({
   FIST: 'FIST',
 });
 
+// Compact numeric wire IDs for low-latency port messaging (gesture definitions unchanged)
+export const GESTURE_LIST = Object.freeze([
+  GESTURES.IDLE,
+  GESTURES.POINT,
+  GESTURES.CLICK,
+  GESTURES.RIGHT_CLICK,
+  GESTURES.HOLD,
+  GESTURES.THUMB_UP,
+  GESTURES.THUMB_DOWN,
+  GESTURES.OK_SIGN,
+  GESTURES.OPEN_PALM,
+  GESTURES.FIST,
+]);
+
+export const GESTURE_TO_ID = Object.freeze(
+  Object.fromEntries(GESTURE_LIST.map((name, idx) => [name, idx]))
+);
+
+export function gestureToId(name) {
+  return GESTURE_TO_ID[name] ?? 0;
+}
+
+export function idToGesture(id) {
+  return GESTURE_LIST[id] ?? GESTURES.IDLE;
+}
+
 export const LANDMARK = Object.freeze({
   WRIST: 0,
   THUMB_CMC: 1,

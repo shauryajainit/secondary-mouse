@@ -20,9 +20,12 @@ import {
 
 export const DEFAULT_CURSOR_CONFIG = Object.freeze({
   activeRegionMargin: 0.15,
-  smoothMinCutoff: 1.2,
-  smoothBeta: 8.0,
+  // Re-tuned One Euro filter: lower minCutoff for rock-solid stillness, higher beta for zero-lag fast motion
+  smoothMinCutoff: 0.7,
+  smoothBeta: 25.0,
   smoothDCutoff: 1.0,
+  // Velocity-based lead prediction (ms) to compensate for camera + detection + IPC + paint delay
+  predictionMs: 28,
   clickCooldownMs: 400,
   rightClickCooldownMs: 500,
   noHandHideDelayMs: 350,
@@ -33,6 +36,7 @@ export const DEFAULT_CURSOR_CONFIG = Object.freeze({
 
 /**
  * 1€ (One Euro) Filter — speed-adaptive low-pass filter (Casiez et al., CHI 2012).
+ * Exposes smoothed velocity (`getVelocity()`) for velocity-based latency compensation.
  */
 export class OneEuroFilter {
   constructor() {
@@ -54,7 +58,11 @@ export class OneEuroFilter {
     this.prevTime = timestampMs;
   }
 
-  filter(value, timestampMs, minCutoff = 1.2, beta = 8.0, dCutoff = 1.0) {
+  getVelocity() {
+    return Number.isFinite(this.prevDeriv) ? this.prevDeriv : 0;
+  }
+
+  filter(value, timestampMs, minCutoff = 0.7, beta = 25.0, dCutoff = 1.0) {
     if (this.prevTime === null || this.prevFiltered === null) {
       this.reset(value, timestampMs);
       return value;
@@ -77,6 +85,30 @@ export class OneEuroFilter {
 
     return filtered;
   }
+}
+
+/**
+ * Velocity-based lead prediction to compensate for end-to-end pipeline delay.
+ * Uses a smooth low-speed deadzone so stillness stays completely jitter-free,
+ * and clamps max lead distance to prevent overshoot on noisy spikes.
+ */
+export function applyVelocityPrediction(
+  filteredValue,
+  velocityNormPerSec,
+  predictionMs = 28,
+  maxLeadNorm = 0.055
+) {
+  if (!Number.isFinite(filteredValue)) return 0.5;
+  const leadSec = clamp(Number(predictionMs) || 0, 0, 120) / 1000;
+  if (leadSec <= 0 || !Number.isFinite(velocityNormPerSec)) {
+    return clamp(filteredValue, 0, 1);
+  }
+
+  const speed = Math.abs(velocityNormPerSec);
+  // Smooth ramp: 0 below 0.06 norm/s (hand still), 1 above 0.22 norm/s (intentional move)
+  const gain = clamp((speed - 0.06) / 0.16, 0, 1);
+  const delta = clamp(velocityNormPerSec * leadSec * gain, -maxLeadNorm, maxLeadNorm);
+  return clamp(filteredValue + delta, 0, 1);
 }
 
 /**
@@ -122,8 +154,9 @@ function buildCursorCss() {
       z-index: 2147483647;
       transform: translate3d(-100px, -100px, 0);
       opacity: 0;
-      transition: opacity 180ms ease;
-      will-change: transform, opacity;
+      transition: opacity 160ms ease;
+      will-change: transform;
+      contain: layout style;
       font-family: Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
     }
     .air-mouse-cursor[data-visible="true"] { opacity: 1; }
@@ -517,6 +550,7 @@ export class VirtualCursor {
     this.onEvent = onEvent;
     this.root = options.root || null;
     this.onOpenLink = options.onOpenLink || null;
+    this.onPaint = typeof options.onPaint === 'function' ? options.onPaint : null;
 
     this.dispatcher =
       options.dispatcher ||
@@ -573,6 +607,31 @@ export class VirtualCursor {
     this.ctxMenuEl = null;
     this.toastEl = null;
     this._toastTimer = null;
+
+    // rAF-scheduled cursor paint & dirty-check cache (zero layout thrash)
+    this._renderRafId = null;
+    this._renderDirty = false;
+    this._desiredVisible = false;
+    this._desiredDimmed = false;
+    this._lastRenderedX = null;
+    this._lastRenderedY = null;
+    this._lastRenderedState = null;
+    this._lastRenderedVisible = null;
+    this._lastRenderedDimmed = null;
+    this._lastRenderedAssist = null;
+    this._lastRenderedScrollBadge = null;
+    this._lastRenderedAnnotate = null;
+    this._lastRenderedTool = null;
+    this._lastRenderedDrawing = null;
+    this._lastRenderedColor = null;
+    this._lastRenderedRadiusText = null;
+    this._lastRenderedRadiusVis = null;
+    this._lastRenderedChargeAct = null;
+
+    // Throttled elementFromPoint / hover dispatch (~30 Hz & >2px movement)
+    this._lastHoverDispatchMs = -Infinity;
+    this._lastHoverX = null;
+    this._lastHoverY = null;
 
     this.el = null;
     this.rippleEl = null;
@@ -729,26 +788,50 @@ export class VirtualCursor {
 
   _renderAnnotationVisuals() {
     if (!this.el) return;
-    this.el.dataset.annotate = this.annotationActive ? 'true' : 'false';
-    this.el.dataset.tool = this.annotationTool;
-    this.el.dataset.drawing = this.annotationDrawing ? 'true' : 'false';
-    if (this.el.style?.setProperty) {
+    const annStr = this.annotationActive ? 'true' : 'false';
+    if (this._lastRenderedAnnotate !== annStr) {
+      this._lastRenderedAnnotate = annStr;
+      this.el.dataset.annotate = annStr;
+    }
+    if (this._lastRenderedTool !== this.annotationTool) {
+      this._lastRenderedTool = this.annotationTool;
+      this.el.dataset.tool = this.annotationTool;
+    }
+    const drawStr = this.annotationDrawing ? 'true' : 'false';
+    if (this._lastRenderedDrawing !== drawStr) {
+      this._lastRenderedDrawing = drawStr;
+      this.el.dataset.drawing = drawStr;
+    }
+    if (this._lastRenderedColor !== this.annotationColor && this.el.style?.setProperty) {
+      this._lastRenderedColor = this.annotationColor;
       this.el.style.setProperty('--air-pen-color', this.annotationColor);
     }
 
     if (this.radiusLabelEl) {
       const showRadius =
         this.annotationActive && this.annotationTool === 'circle' && this.annotationDrawing;
-      this.radiusLabelEl.dataset.visible = showRadius ? 'true' : 'false';
+      const visStr = showRadius ? 'true' : 'false';
+      if (this._lastRenderedRadiusVis !== visStr) {
+        this._lastRenderedRadiusVis = visStr;
+        this.radiusLabelEl.dataset.visible = visStr;
+      }
       if (showRadius) {
-        this.radiusLabelEl.textContent = `r: ${Math.round(this.liveRadiusPx)} px`;
+        const text = `r: ${Math.round(this.liveRadiusPx)} px`;
+        if (this._lastRenderedRadiusText !== text) {
+          this._lastRenderedRadiusText = text;
+          this.radiusLabelEl.textContent = text;
+        }
       }
     }
 
     if (this.chargeEl && this.chargeFgEl && this.chargeLabelEl) {
       const ch = this.chargeState;
       const showCharge = Boolean(ch && ch.active && ch.progress > 0);
-      this.chargeEl.dataset.active = showCharge ? 'true' : 'false';
+      const actStr = showCharge ? 'true' : 'false';
+      if (this._lastRenderedChargeAct !== actStr) {
+        this._lastRenderedChargeAct = actStr;
+        this.chargeEl.dataset.active = actStr;
+      }
       if (showCharge) {
         const offset = this._chargeCircumference * (1 - clamp(ch.progress, 0, 1));
         this.chargeFgEl.setAttribute('stroke-dashoffset', offset.toFixed(2));
@@ -759,6 +842,10 @@ export class VirtualCursor {
   }
 
   destroy() {
+    if (this._renderRafId !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(this._renderRafId);
+      this._renderRafId = null;
+    }
     this.closeContextMenu();
     this._stopScroll();
     this._endHoldIfActive();
@@ -816,8 +903,9 @@ export class VirtualCursor {
    * (Chrome extension offscreen mode, avoiding double-filtering!).
    */
   update({
-    tip,
+    tip = null,
     preSmoothedNorm = null,
+    preMappedNorm = null,
     gesture,
     rawGesture,
     gestureChanged,
@@ -830,6 +918,7 @@ export class VirtualCursor {
     const minCutoff = this.config.smoothMinCutoff ?? DEFAULT_CURSOR_CONFIG.smoothMinCutoff;
     const beta = this.config.smoothBeta ?? DEFAULT_CURSOR_CONFIG.smoothBeta;
     const dCutoff = this.config.smoothDCutoff ?? DEFAULT_CURSOR_CONFIG.smoothDCutoff;
+    const predictionMs = this.config.predictionMs ?? DEFAULT_CURSOR_CONFIG.predictionMs;
 
     const validTip =
       tip && Number.isFinite(tip.x) && Number.isFinite(tip.y) ? tip : null;
@@ -839,10 +928,18 @@ export class VirtualCursor {
       Number.isFinite(preSmoothedNorm.y)
         ? { x: clamp(preSmoothedNorm.x, 0, 1), y: clamp(preSmoothedNorm.y, 0, 1) }
         : null;
+    const validPreMapped =
+      preMappedNorm &&
+      Number.isFinite(preMappedNorm.x) &&
+      Number.isFinite(preMappedNorm.y)
+        ? { x: clamp(preMappedNorm.x, 0, 1), y: clamp(preMappedNorm.y, 0, 1) }
+        : null;
 
-    const mapped = validTip
-      ? this.mapCameraToViewportNorm(validTip.x, validTip.y)
-      : validPreSmoothed || { x: safeNorm(this.rawNormX, 0.5), y: safeNorm(this.rawNormY, 0.5) };
+    const mapped = validPreMapped
+      ? validPreMapped
+      : validTip
+        ? this.mapCameraToViewportNorm(validTip.x, validTip.y)
+        : validPreSmoothed || { x: safeNorm(this.rawNormX, 0.5), y: safeNorm(this.rawNormY, 0.5) };
 
     if (reentered) {
       this.filterX.reset(this.rawNormX, timestampMs);
@@ -882,16 +979,10 @@ export class VirtualCursor {
           this.rawNormX = clamp(validPreSmoothed.x, 0, 1);
           this.rawNormY = clamp(validPreSmoothed.y, 0, 1);
         } else {
-          this.rawNormX = clamp(
-            this.filterX.filter(mapped.x, timestampMs, minCutoff, beta, dCutoff),
-            0,
-            1
-          );
-          this.rawNormY = clamp(
-            this.filterY.filter(mapped.y, timestampMs, minCutoff, beta, dCutoff),
-            0,
-            1
-          );
+          const fx = this.filterX.filter(mapped.x, timestampMs, minCutoff, beta, dCutoff);
+          const fy = this.filterY.filter(mapped.y, timestampMs, minCutoff, beta, dCutoff);
+          this.rawNormX = applyVelocityPrediction(fx, this.filterX.getVelocity(), predictionMs);
+          this.rawNormY = applyVelocityPrediction(fy, this.filterY.getVelocity(), predictionMs);
         }
 
         const vw = Math.max(1, window.innerWidth);
@@ -1120,38 +1211,119 @@ export class VirtualCursor {
 
   _renderCursor(visible, dimmed) {
     if (!this.el) return;
+    this._desiredVisible = Boolean(visible);
+    this._desiredDimmed = Boolean(dimmed);
+    this._renderDirty = true;
+
+    if (typeof requestAnimationFrame === 'function') {
+      if (this._renderRafId === null) {
+        this._renderRafId = requestAnimationFrame(this._flushRender);
+      }
+    } else {
+      this._flushRender(performance.now());
+    }
+  }
+
+  _flushRender = (rafNow) => {
+    this._renderRafId = null;
+    if (!this.el || !this._renderDirty) return;
+    this._renderDirty = false;
+
     const { x, y } = this.getScreenCoords();
-    this.el.style.transform = `translate3d(${x}px, ${y}px, 0)`;
-    this.el.dataset.state = this.state;
-    this.el.dataset.visible = visible ? 'true' : 'false';
-    this.el.dataset.dimmed = dimmed ? 'true' : 'false';
-    this.el.dataset.assist = this.assistActive ? 'true' : 'false';
+    if (x !== this._lastRenderedX || y !== this._lastRenderedY) {
+      this._lastRenderedX = x;
+      this._lastRenderedY = y;
+      this.el.style.transform = `translate3d(${x}px, ${y}px, 0)`;
+    }
+
+    if (this._lastRenderedState !== this.state) {
+      this._lastRenderedState = this.state;
+      this.el.dataset.state = this.state;
+    }
+
+    const visStr = this._desiredVisible ? 'true' : 'false';
+    if (this._lastRenderedVisible !== visStr) {
+      this._lastRenderedVisible = visStr;
+      this.el.dataset.visible = visStr;
+    }
+
+    const dimStr = this._desiredDimmed ? 'true' : 'false';
+    if (this._lastRenderedDimmed !== dimStr) {
+      this._lastRenderedDimmed = dimStr;
+      this.el.dataset.dimmed = dimStr;
+    }
+
+    const assistStr = this.assistActive ? 'true' : 'false';
+    if (this._lastRenderedAssist !== assistStr) {
+      this._lastRenderedAssist = assistStr;
+      this.el.dataset.assist = assistStr;
+    }
+
     this._renderAnnotationVisuals();
+
     if (this.scrollBadgeEl) {
-      this.scrollBadgeEl.textContent =
+      const badge =
         this.state === GESTURES.THUMB_UP
           ? '▲'
           : this.state === GESTURES.THUMB_DOWN
             ? '▼'
             : '';
+      if (this._lastRenderedScrollBadge !== badge) {
+        this._lastRenderedScrollBadge = badge;
+        this.scrollBadgeEl.textContent = badge;
+      }
     }
-  }
+
+    if (this.onPaint) {
+      this.onPaint(rafNow);
+    }
+  };
 
   _playRipple(isRight = false) {
     if (!this.rippleEl) return;
+    if (typeof this.rippleEl.animate === 'function') {
+      this.rippleEl.style.borderColor = isRight ? '#e879f9' : '#22d3ee';
+      this.rippleEl.animate(
+        [
+          { transform: 'scale(0.55)', opacity: 0.95 },
+          { transform: 'scale(2.4)', opacity: 0 },
+        ],
+        { duration: 420, easing: 'cubic-bezier(0.16, 1, 0.3, 1)', fill: 'forwards' }
+      );
+      return;
+    }
     this.rippleEl.classList.remove('is-rippling', 'is-right-rippling');
-    void this.rippleEl.offsetWidth;
-    this.rippleEl.classList.add(isRight ? 'is-right-rippling' : 'is-rippling');
+    requestAnimationFrame(() => {
+      if (this.rippleEl) {
+        this.rippleEl.classList.add(isRight ? 'is-right-rippling' : 'is-rippling');
+      }
+    });
   }
 
   _resolvePoint(x, y) {
-    return resolveElementAtPoint(x, y, this.ctxMenuOpen ? this.root : null);
+    // Always pass Shadow DOM root when available so the pointer hand can operate
+    // both the custom context menu and the in-page collapsible control chip.
+    return resolveElementAtPoint(x, y, this.root || null);
   }
 
   _resolveActionTarget() {
     const { x, y } = this.getScreenCoords();
 
-    // If custom context menu is open, always check menu items first
+    // Always check interactive Shadow DOM controls first (context menu, control chip, toolbar)
+    if (this.root) {
+      const shadowHit = resolveElementAtPoint(x, y, this.root);
+      if (shadowHit.inShadowMenu) {
+        return {
+          target: shadowHit.target,
+          x: shadowHit.clientX,
+          y: shadowHit.clientY,
+          view: shadowHit.view,
+          assisted: false,
+          inShadowMenu: true,
+        };
+      }
+    }
+
     if (this.ctxMenuOpen) {
       const hit = resolveElementAtPoint(x, y, this.root);
       return {
@@ -1193,6 +1365,8 @@ export class VirtualCursor {
   }
 
   _clearHover() {
+    this._lastHoverX = null;
+    this._lastHoverY = null;
     if (!this.hoveredElement) return;
     const { x, y } = this.getScreenCoords();
     this.dispatcher.updateHover(this.hoveredElement, null, x, y, { isHolding: this.isHolding });
@@ -1201,6 +1375,21 @@ export class VirtualCursor {
 
   _dispatchMove(timestampMs) {
     const { x, y } = this.getScreenCoords();
+
+    // Throttle elementFromPoint + hover/move dispatch to ~30 Hz AND > 2px movement
+    const movedEnough =
+      this._lastHoverX === null ||
+      Math.hypot(x - this._lastHoverX, y - this._lastHoverY) > 2;
+    const intervalElapsed = timestampMs - this._lastHoverDispatchMs >= 33;
+
+    if (!movedEnough || !intervalElapsed) {
+      return;
+    }
+
+    this._lastHoverDispatchMs = timestampMs;
+    this._lastHoverX = x;
+    this._lastHoverY = y;
+
     const hit = this._resolvePoint(x, y);
 
     if (hit.target !== this.hoveredElement) {

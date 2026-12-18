@@ -15,9 +15,8 @@ export const DEFAULT_CONFIG = Object.freeze({
   ...DEFAULT_ANNOTATION_CONFIG,
   showDebugOverlay: true,
   showDiagnostics: false,
-  trackerHostMode: 'auto', // 'auto' (offscreen w/ automatic popup-window fallback) | 'window'
-  realInputPauseMs: 5000, // Pause virtual cursor for 5s on Esc or sustained real mouse movement
-  realMouseMovePauseMs: 300, // Sustained real mouse movement duration (ms) to trigger pause
+  trackerHostMode: 'offscreen', // Always run tracker in offscreen document (never visible popup window)
+  realInputPauseMs: 5000, // Pause virtual cursor for 5s on genuine mouse move or Esc
 });
 
 export function createConfig(overrides = {}) {

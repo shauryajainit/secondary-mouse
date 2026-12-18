@@ -12,6 +12,24 @@
     OPEN_PALM: "OPEN_PALM",
     FIST: "FIST"
   });
+  var GESTURE_LIST = Object.freeze([
+    GESTURES.IDLE,
+    GESTURES.POINT,
+    GESTURES.CLICK,
+    GESTURES.RIGHT_CLICK,
+    GESTURES.HOLD,
+    GESTURES.THUMB_UP,
+    GESTURES.THUMB_DOWN,
+    GESTURES.OK_SIGN,
+    GESTURES.OPEN_PALM,
+    GESTURES.FIST
+  ]);
+  var GESTURE_TO_ID = Object.freeze(
+    Object.fromEntries(GESTURE_LIST.map((name, idx) => [name, idx]))
+  );
+  function idToGesture(id) {
+    return GESTURE_LIST[id] ?? GESTURES.IDLE;
+  }
   var LANDMARK = Object.freeze({
     WRIST: 0,
     THUMB_CMC: 1,
@@ -65,18 +83,25 @@
     aimAssistSlowdownMargin: 12,
     aimAssistHysteresis: 1.5,
     aimAssistFastSpeedThreshold: 650,
-    aimAssistScanIntervalMs: 200
+    aimAssistScanIntervalMs: 1200
   });
   var ASSIST_STYLE_ID = "air-mouse-aim-assist-styles";
+  var MAX_CACHED_TARGETS = 250;
+  var MUTATION_DEBOUNCE_MS = 250;
+  var VIEWPORT_DEBOUNCE_MS = 150;
   var INTERACTIVE_SELECTOR = [
     "button",
     "a[href]",
-    "input",
+    'input:not([type="hidden"])',
     "select",
     "textarea",
     '[role="button"]',
+    '[role="link"]',
+    '[role="tab"]',
+    '[role="menuitem"]',
     "[onclick]",
-    "label"
+    "summary",
+    "label[for]"
   ].join(",");
   function ensureAssistStyles() {
     if (typeof document === "undefined" || !document.head) return;
@@ -117,17 +142,43 @@
       this.suspended = false;
       this._mutationObserver = null;
       this._scanTimer = null;
+      this._debounceTimer = null;
+      this._idleHandle = null;
       this._onViewportChange = () => {
-        if (!this.suspended) this.dirty = true;
+        if (!this.suspended) this._scheduleRefresh(VIEWPORT_DEBOUNCE_MS);
       };
       ensureAssistStyles();
       this._startWatchers();
     }
+    _scheduleRefresh(delayMs = MUTATION_DEBOUNCE_MS) {
+      if (this.suspended || typeof window === "undefined") return;
+      this.dirty = true;
+      if (this._debounceTimer !== null) return;
+      this._debounceTimer = window.setTimeout(() => {
+        this._debounceTimer = null;
+        if (this.suspended || !this.dirty) return;
+        if (typeof window.requestIdleCallback === "function") {
+          if (this._idleHandle !== null) return;
+          this._idleHandle = window.requestIdleCallback(
+            () => {
+              this._idleHandle = null;
+              if (!this.suspended) this.refreshTargets();
+            },
+            { timeout: 250 }
+          );
+        } else {
+          this.refreshTargets();
+        }
+      }, delayMs);
+    }
     _startWatchers() {
       if (typeof window === "undefined" || typeof document === "undefined") return;
-      const intervalMs = this.config.aimAssistScanIntervalMs ?? DEFAULT_AIM_ASSIST_CONFIG.aimAssistScanIntervalMs;
+      const intervalMs = Math.max(
+        400,
+        this.config.aimAssistScanIntervalMs ?? DEFAULT_AIM_ASSIST_CONFIG.aimAssistScanIntervalMs
+      );
       this._scanTimer = window.setInterval(() => {
-        if (!this.suspended) this.dirty = true;
+        if (!this.suspended) this._scheduleRefresh(0);
       }, intervalMs);
       window.addEventListener("scroll", this._onViewportChange, { passive: true, capture: true });
       window.addEventListener("resize", this._onViewportChange, { passive: true });
@@ -141,7 +192,7 @@
             if (m.target instanceof Element && (m.target.classList?.contains("air-mouse-cursor") || m.target.id === "air-mouse-extension-root")) {
               continue;
             }
-            this.dirty = true;
+            this._scheduleRefresh(MUTATION_DEBOUNCE_MS);
             break;
           }
         });
@@ -152,12 +203,21 @@
           attributeFilter: ["class", "style", "hidden", "disabled", "aria-disabled"]
         });
       }
+      this._scheduleRefresh(50);
     }
     destroy() {
       this.clearVisualHighlight();
       if (this._scanTimer !== null) {
         clearInterval(this._scanTimer);
         this._scanTimer = null;
+      }
+      if (this._debounceTimer !== null) {
+        clearTimeout(this._debounceTimer);
+        this._debounceTimer = null;
+      }
+      if (this._idleHandle !== null && typeof window !== "undefined" && typeof window.cancelIdleCallback === "function") {
+        window.cancelIdleCallback(this._idleHandle);
+        this._idleHandle = null;
       }
       if (this._mutationObserver) {
         this._mutationObserver.disconnect();
@@ -175,7 +235,7 @@
       if (next) {
         this.reset();
       } else {
-        this.dirty = true;
+        this._scheduleRefresh(50);
       }
     }
     refreshTargets(now = performance.now()) {
@@ -191,39 +251,28 @@
       }
       const vw = window.innerWidth;
       const vh = window.innerHeight;
-      const seen = /* @__PURE__ */ new Set();
       const candidates = [];
-      const considerElement = (el, requirePointerCheck = false) => {
-        if (!el || seen.has(el)) return;
-        if (el.id === "air-mouse-extension-root") return;
-        if (el.closest?.(".air-mouse-cursor, #air-mouse-extension-root")) return;
-        if (el.disabled === true) return;
-        if (el.getAttribute?.("aria-disabled") === "true") return;
-        if (el.getAttribute?.("aria-hidden") === "true") return;
+      const nodes = document.querySelectorAll(INTERACTIVE_SELECTOR);
+      for (let i = 0; i < nodes.length && candidates.length < MAX_CACHED_TARGETS; i++) {
+        const el = nodes[i];
+        if (!el || el.id === "air-mouse-extension-root") continue;
+        if (el.disabled === true) continue;
+        if (el.getAttribute?.("aria-disabled") === "true") continue;
+        if (el.getAttribute?.("aria-hidden") === "true") continue;
         const rect = el.getBoundingClientRect();
-        if (rect.width < 4 || rect.height < 4) return;
-        if (rect.right <= 0 || rect.left >= vw || rect.bottom <= 0 || rect.top >= vh) return;
-        if (rect.width > vw * 0.65 && rect.height > vh * 0.45) return;
+        if (rect.width < 4 || rect.height < 4) continue;
+        if (rect.right <= 0 || rect.left >= vw || rect.bottom <= 0 || rect.top >= vh) continue;
+        if (rect.width > vw * 0.65 && rect.height > vh * 0.45) continue;
         const style = window.getComputedStyle(el);
-        if (style.display === "none" || style.visibility === "hidden" || style.pointerEvents === "none" || parseFloat(style.opacity) === 0) {
-          return;
+        if (style.display === "none" || style.visibility === "hidden" || style.pointerEvents === "none" || style.opacity === "0") {
+          continue;
         }
-        if (requirePointerCheck && style.cursor !== "pointer") return;
-        seen.add(el);
         candidates.push({
           el,
           rect,
           cx: rect.left + rect.width / 2,
           cy: rect.top + rect.height / 2
         });
-      };
-      document.querySelectorAll(INTERACTIVE_SELECTOR).forEach((el) => considerElement(el, false));
-      const allEls = document.body ? document.body.querySelectorAll("div, span, li, article, section, a") : [];
-      for (const el of allEls) {
-        if (seen.has(el)) continue;
-        if (el.parentElement && seen.has(el.parentElement)) continue;
-        if (el.closest?.('button, a[href], label, [role="button"]')) continue;
-        considerElement(el, true);
       }
       this.targets = candidates;
       return this.targets;
@@ -272,9 +321,8 @@
           rawSpeed
         };
       }
-      const scanInterval = this.config.aimAssistScanIntervalMs ?? DEFAULT_AIM_ASSIST_CONFIG.aimAssistScanIntervalMs;
-      if (this.dirty || timestampMs - this.lastScanTime >= scanInterval) {
-        this.refreshTargets(timestampMs);
+      if (this.dirty) {
+        this._scheduleRefresh(80);
       }
       if (this.assistedX === null || this.assistedY === null) {
         this.assistedX = rawX;
@@ -462,9 +510,10 @@
   function resolveElementAtPoint(x, y, shadowRoot = null) {
     if (shadowRoot && typeof shadowRoot.elementFromPoint === "function") {
       const shadowHit = shadowRoot.elementFromPoint(x, y);
-      if (shadowHit && shadowHit.dataset?.airMenuInteractive === "true") {
+      const interactive = shadowHit?.closest?.('[data-air-menu-interactive="true"]') || (shadowHit?.dataset?.airMenuInteractive === "true" ? shadowHit : null);
+      if (interactive) {
         return {
-          target: shadowHit,
+          target: interactive,
           clientX: x,
           clientY: y,
           view: window,
@@ -668,7 +717,7 @@
       if (target.dataset) target.dataset.airActive = "true";
       this._dispatch(target, new PointerEvent("pointerdown", downInit));
       this._dispatch(target, new MouseEvent("mousedown", downInit));
-      const docFocused = typeof document === "undefined" || typeof document.hasFocus !== "function" ? true : document.hasFocus();
+      const docFocused = typeof document === "undefined" || typeof document.hasFocus !== "function" ? true : !document.hidden && document.visibilityState === "visible" && document.hasFocus();
       if (docFocused && needsFocusOnClick(target) && typeof target.focus === "function") {
         try {
           target.focus({ preventScroll: true });
@@ -747,9 +796,12 @@
   // extension/shared/cursor.js
   var DEFAULT_CURSOR_CONFIG = Object.freeze({
     activeRegionMargin: 0.15,
-    smoothMinCutoff: 1.2,
-    smoothBeta: 8,
+    // Re-tuned One Euro filter: lower minCutoff for rock-solid stillness, higher beta for zero-lag fast motion
+    smoothMinCutoff: 0.7,
+    smoothBeta: 25,
     smoothDCutoff: 1,
+    // Velocity-based lead prediction (ms) to compensate for camera + detection + IPC + paint delay
+    predictionMs: 28,
     clickCooldownMs: 400,
     rightClickCooldownMs: 500,
     noHandHideDelayMs: 350,
@@ -774,7 +826,10 @@
       this.prevDeriv = 0;
       this.prevTime = timestampMs;
     }
-    filter(value, timestampMs, minCutoff = 1.2, beta = 8, dCutoff = 1) {
+    getVelocity() {
+      return Number.isFinite(this.prevDeriv) ? this.prevDeriv : 0;
+    }
+    filter(value, timestampMs, minCutoff = 0.7, beta = 25, dCutoff = 1) {
       if (this.prevTime === null || this.prevFiltered === null) {
         this.reset(value, timestampMs);
         return value;
@@ -793,6 +848,17 @@
       return filtered;
     }
   };
+  function applyVelocityPrediction(filteredValue, velocityNormPerSec, predictionMs = 28, maxLeadNorm = 0.055) {
+    if (!Number.isFinite(filteredValue)) return 0.5;
+    const leadSec = clamp2(Number(predictionMs) || 0, 0, 120) / 1e3;
+    if (leadSec <= 0 || !Number.isFinite(velocityNormPerSec)) {
+      return clamp2(filteredValue, 0, 1);
+    }
+    const speed = Math.abs(velocityNormPerSec);
+    const gain = clamp2((speed - 0.06) / 0.16, 0, 1);
+    const delta = clamp2(velocityNormPerSec * leadSec * gain, -maxLeadNorm, maxLeadNorm);
+    return clamp2(filteredValue + delta, 0, 1);
+  }
   function mapCameraPointToNorm(rawX, rawY, activeRegionMargin = 0.15) {
     if (!Number.isFinite(rawX) || !Number.isFinite(rawY)) {
       return { x: 0.5, y: 0.5 };
@@ -828,8 +894,9 @@
       z-index: 2147483647;
       transform: translate3d(-100px, -100px, 0);
       opacity: 0;
-      transition: opacity 180ms ease;
-      will-change: transform, opacity;
+      transition: opacity 160ms ease;
+      will-change: transform;
+      contain: layout style;
       font-family: Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
     }
     .air-mouse-cursor[data-visible="true"] { opacity: 1; }
@@ -1214,6 +1281,7 @@
       this.onEvent = onEvent;
       this.root = options.root || null;
       this.onOpenLink = options.onOpenLink || null;
+      this.onPaint = typeof options.onPaint === "function" ? options.onPaint : null;
       this.dispatcher = options.dispatcher || new SyntheticInputDispatcher({
         onUntrustedBlocked: (msg) => this.showToast(msg, "warn")
       });
@@ -1259,6 +1327,27 @@
       this.ctxMenuEl = null;
       this.toastEl = null;
       this._toastTimer = null;
+      this._renderRafId = null;
+      this._renderDirty = false;
+      this._desiredVisible = false;
+      this._desiredDimmed = false;
+      this._lastRenderedX = null;
+      this._lastRenderedY = null;
+      this._lastRenderedState = null;
+      this._lastRenderedVisible = null;
+      this._lastRenderedDimmed = null;
+      this._lastRenderedAssist = null;
+      this._lastRenderedScrollBadge = null;
+      this._lastRenderedAnnotate = null;
+      this._lastRenderedTool = null;
+      this._lastRenderedDrawing = null;
+      this._lastRenderedColor = null;
+      this._lastRenderedRadiusText = null;
+      this._lastRenderedRadiusVis = null;
+      this._lastRenderedChargeAct = null;
+      this._lastHoverDispatchMs = -Infinity;
+      this._lastHoverX = null;
+      this._lastHoverY = null;
       this.el = null;
       this.rippleEl = null;
       this.scrollBadgeEl = null;
@@ -1390,23 +1479,47 @@
     }
     _renderAnnotationVisuals() {
       if (!this.el) return;
-      this.el.dataset.annotate = this.annotationActive ? "true" : "false";
-      this.el.dataset.tool = this.annotationTool;
-      this.el.dataset.drawing = this.annotationDrawing ? "true" : "false";
-      if (this.el.style?.setProperty) {
+      const annStr = this.annotationActive ? "true" : "false";
+      if (this._lastRenderedAnnotate !== annStr) {
+        this._lastRenderedAnnotate = annStr;
+        this.el.dataset.annotate = annStr;
+      }
+      if (this._lastRenderedTool !== this.annotationTool) {
+        this._lastRenderedTool = this.annotationTool;
+        this.el.dataset.tool = this.annotationTool;
+      }
+      const drawStr = this.annotationDrawing ? "true" : "false";
+      if (this._lastRenderedDrawing !== drawStr) {
+        this._lastRenderedDrawing = drawStr;
+        this.el.dataset.drawing = drawStr;
+      }
+      if (this._lastRenderedColor !== this.annotationColor && this.el.style?.setProperty) {
+        this._lastRenderedColor = this.annotationColor;
         this.el.style.setProperty("--air-pen-color", this.annotationColor);
       }
       if (this.radiusLabelEl) {
         const showRadius = this.annotationActive && this.annotationTool === "circle" && this.annotationDrawing;
-        this.radiusLabelEl.dataset.visible = showRadius ? "true" : "false";
+        const visStr = showRadius ? "true" : "false";
+        if (this._lastRenderedRadiusVis !== visStr) {
+          this._lastRenderedRadiusVis = visStr;
+          this.radiusLabelEl.dataset.visible = visStr;
+        }
         if (showRadius) {
-          this.radiusLabelEl.textContent = `r: ${Math.round(this.liveRadiusPx)} px`;
+          const text = `r: ${Math.round(this.liveRadiusPx)} px`;
+          if (this._lastRenderedRadiusText !== text) {
+            this._lastRenderedRadiusText = text;
+            this.radiusLabelEl.textContent = text;
+          }
         }
       }
       if (this.chargeEl && this.chargeFgEl && this.chargeLabelEl) {
         const ch = this.chargeState;
         const showCharge = Boolean(ch && ch.active && ch.progress > 0);
-        this.chargeEl.dataset.active = showCharge ? "true" : "false";
+        const actStr = showCharge ? "true" : "false";
+        if (this._lastRenderedChargeAct !== actStr) {
+          this._lastRenderedChargeAct = actStr;
+          this.chargeEl.dataset.active = actStr;
+        }
         if (showCharge) {
           const offset = this._chargeCircumference * (1 - clamp2(ch.progress, 0, 1));
           this.chargeFgEl.setAttribute("stroke-dashoffset", offset.toFixed(2));
@@ -1416,6 +1529,10 @@
       }
     }
     destroy() {
+      if (this._renderRafId !== null && typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(this._renderRafId);
+        this._renderRafId = null;
+      }
       this.closeContextMenu();
       this._stopScroll();
       this._endHoldIfActive();
@@ -1468,8 +1585,9 @@
      * (Chrome extension offscreen mode, avoiding double-filtering!).
      */
     update({
-      tip,
+      tip = null,
       preSmoothedNorm = null,
+      preMappedNorm = null,
       gesture,
       rawGesture,
       gestureChanged,
@@ -1481,9 +1599,11 @@
       const minCutoff = this.config.smoothMinCutoff ?? DEFAULT_CURSOR_CONFIG.smoothMinCutoff;
       const beta = this.config.smoothBeta ?? DEFAULT_CURSOR_CONFIG.smoothBeta;
       const dCutoff = this.config.smoothDCutoff ?? DEFAULT_CURSOR_CONFIG.smoothDCutoff;
+      const predictionMs = this.config.predictionMs ?? DEFAULT_CURSOR_CONFIG.predictionMs;
       const validTip = tip && Number.isFinite(tip.x) && Number.isFinite(tip.y) ? tip : null;
       const validPreSmoothed = preSmoothedNorm && Number.isFinite(preSmoothedNorm.x) && Number.isFinite(preSmoothedNorm.y) ? { x: clamp2(preSmoothedNorm.x, 0, 1), y: clamp2(preSmoothedNorm.y, 0, 1) } : null;
-      const mapped = validTip ? this.mapCameraToViewportNorm(validTip.x, validTip.y) : validPreSmoothed || { x: safeNorm(this.rawNormX, 0.5), y: safeNorm(this.rawNormY, 0.5) };
+      const validPreMapped = preMappedNorm && Number.isFinite(preMappedNorm.x) && Number.isFinite(preMappedNorm.y) ? { x: clamp2(preMappedNorm.x, 0, 1), y: clamp2(preMappedNorm.y, 0, 1) } : null;
+      const mapped = validPreMapped ? validPreMapped : validTip ? this.mapCameraToViewportNorm(validTip.x, validTip.y) : validPreSmoothed || { x: safeNorm(this.rawNormX, 0.5), y: safeNorm(this.rawNormY, 0.5) };
       if (reentered) {
         this.filterX.reset(this.rawNormX, timestampMs);
         this.filterY.reset(this.rawNormY, timestampMs);
@@ -1517,16 +1637,10 @@
             this.rawNormX = clamp2(validPreSmoothed.x, 0, 1);
             this.rawNormY = clamp2(validPreSmoothed.y, 0, 1);
           } else {
-            this.rawNormX = clamp2(
-              this.filterX.filter(mapped.x, timestampMs, minCutoff, beta, dCutoff),
-              0,
-              1
-            );
-            this.rawNormY = clamp2(
-              this.filterY.filter(mapped.y, timestampMs, minCutoff, beta, dCutoff),
-              0,
-              1
-            );
+            const fx = this.filterX.filter(mapped.x, timestampMs, minCutoff, beta, dCutoff);
+            const fy = this.filterY.filter(mapped.y, timestampMs, minCutoff, beta, dCutoff);
+            this.rawNormX = applyVelocityPrediction(fx, this.filterX.getVelocity(), predictionMs);
+            this.rawNormY = applyVelocityPrediction(fy, this.filterY.getVelocity(), predictionMs);
           }
           const vw = Math.max(1, window.innerWidth);
           const vh = Math.max(1, window.innerHeight);
@@ -1726,28 +1840,96 @@
     }
     _renderCursor(visible, dimmed) {
       if (!this.el) return;
-      const { x, y } = this.getScreenCoords();
-      this.el.style.transform = `translate3d(${x}px, ${y}px, 0)`;
-      this.el.dataset.state = this.state;
-      this.el.dataset.visible = visible ? "true" : "false";
-      this.el.dataset.dimmed = dimmed ? "true" : "false";
-      this.el.dataset.assist = this.assistActive ? "true" : "false";
-      this._renderAnnotationVisuals();
-      if (this.scrollBadgeEl) {
-        this.scrollBadgeEl.textContent = this.state === GESTURES.THUMB_UP ? "\u25B2" : this.state === GESTURES.THUMB_DOWN ? "\u25BC" : "";
+      this._desiredVisible = Boolean(visible);
+      this._desiredDimmed = Boolean(dimmed);
+      this._renderDirty = true;
+      if (typeof requestAnimationFrame === "function") {
+        if (this._renderRafId === null) {
+          this._renderRafId = requestAnimationFrame(this._flushRender);
+        }
+      } else {
+        this._flushRender(performance.now());
       }
     }
+    _flushRender = (rafNow) => {
+      this._renderRafId = null;
+      if (!this.el || !this._renderDirty) return;
+      this._renderDirty = false;
+      const { x, y } = this.getScreenCoords();
+      if (x !== this._lastRenderedX || y !== this._lastRenderedY) {
+        this._lastRenderedX = x;
+        this._lastRenderedY = y;
+        this.el.style.transform = `translate3d(${x}px, ${y}px, 0)`;
+      }
+      if (this._lastRenderedState !== this.state) {
+        this._lastRenderedState = this.state;
+        this.el.dataset.state = this.state;
+      }
+      const visStr = this._desiredVisible ? "true" : "false";
+      if (this._lastRenderedVisible !== visStr) {
+        this._lastRenderedVisible = visStr;
+        this.el.dataset.visible = visStr;
+      }
+      const dimStr = this._desiredDimmed ? "true" : "false";
+      if (this._lastRenderedDimmed !== dimStr) {
+        this._lastRenderedDimmed = dimStr;
+        this.el.dataset.dimmed = dimStr;
+      }
+      const assistStr = this.assistActive ? "true" : "false";
+      if (this._lastRenderedAssist !== assistStr) {
+        this._lastRenderedAssist = assistStr;
+        this.el.dataset.assist = assistStr;
+      }
+      this._renderAnnotationVisuals();
+      if (this.scrollBadgeEl) {
+        const badge = this.state === GESTURES.THUMB_UP ? "\u25B2" : this.state === GESTURES.THUMB_DOWN ? "\u25BC" : "";
+        if (this._lastRenderedScrollBadge !== badge) {
+          this._lastRenderedScrollBadge = badge;
+          this.scrollBadgeEl.textContent = badge;
+        }
+      }
+      if (this.onPaint) {
+        this.onPaint(rafNow);
+      }
+    };
     _playRipple(isRight = false) {
       if (!this.rippleEl) return;
+      if (typeof this.rippleEl.animate === "function") {
+        this.rippleEl.style.borderColor = isRight ? "#e879f9" : "#22d3ee";
+        this.rippleEl.animate(
+          [
+            { transform: "scale(0.55)", opacity: 0.95 },
+            { transform: "scale(2.4)", opacity: 0 }
+          ],
+          { duration: 420, easing: "cubic-bezier(0.16, 1, 0.3, 1)", fill: "forwards" }
+        );
+        return;
+      }
       this.rippleEl.classList.remove("is-rippling", "is-right-rippling");
-      void this.rippleEl.offsetWidth;
-      this.rippleEl.classList.add(isRight ? "is-right-rippling" : "is-rippling");
+      requestAnimationFrame(() => {
+        if (this.rippleEl) {
+          this.rippleEl.classList.add(isRight ? "is-right-rippling" : "is-rippling");
+        }
+      });
     }
     _resolvePoint(x, y) {
-      return resolveElementAtPoint(x, y, this.ctxMenuOpen ? this.root : null);
+      return resolveElementAtPoint(x, y, this.root || null);
     }
     _resolveActionTarget() {
       const { x, y } = this.getScreenCoords();
+      if (this.root) {
+        const shadowHit = resolveElementAtPoint(x, y, this.root);
+        if (shadowHit.inShadowMenu) {
+          return {
+            target: shadowHit.target,
+            x: shadowHit.clientX,
+            y: shadowHit.clientY,
+            view: shadowHit.view,
+            assisted: false,
+            inShadowMenu: true
+          };
+        }
+      }
       if (this.ctxMenuOpen) {
         const hit2 = resolveElementAtPoint(x, y, this.root);
         return {
@@ -1786,6 +1968,8 @@
       };
     }
     _clearHover() {
+      this._lastHoverX = null;
+      this._lastHoverY = null;
       if (!this.hoveredElement) return;
       const { x, y } = this.getScreenCoords();
       this.dispatcher.updateHover(this.hoveredElement, null, x, y, { isHolding: this.isHolding });
@@ -1793,6 +1977,14 @@
     }
     _dispatchMove(timestampMs) {
       const { x, y } = this.getScreenCoords();
+      const movedEnough = this._lastHoverX === null || Math.hypot(x - this._lastHoverX, y - this._lastHoverY) > 2;
+      const intervalElapsed = timestampMs - this._lastHoverDispatchMs >= 33;
+      if (!movedEnough || !intervalElapsed) {
+        return;
+      }
+      this._lastHoverDispatchMs = timestampMs;
+      this._lastHoverX = x;
+      this._lastHoverY = y;
       const hit = this._resolvePoint(x, y);
       if (hit.target !== this.hoveredElement) {
         this.dispatcher.updateHover(this.hoveredElement, hit.target, hit.clientX, hit.clientY, {
@@ -2597,12 +2789,10 @@
     ...DEFAULT_ANNOTATION_CONFIG,
     showDebugOverlay: true,
     showDiagnostics: false,
-    trackerHostMode: "auto",
-    // 'auto' (offscreen w/ automatic popup-window fallback) | 'window'
-    realInputPauseMs: 5e3,
-    // Pause virtual cursor for 5s on Esc or sustained real mouse movement
-    realMouseMovePauseMs: 300
-    // Sustained real mouse movement duration (ms) to trigger pause
+    trackerHostMode: "offscreen",
+    // Always run tracker in offscreen document (never visible popup window)
+    realInputPauseMs: 5e3
+    // Pause virtual cursor for 5s on genuine mouse move or Esc
   });
 
   // extension/content/content.js
@@ -2612,6 +2802,15 @@
         const mountPoint = document.documentElement || document.body;
         if (mountPoint) mountPoint.appendChild(host);
       }
+    }, postToSW = function(msg) {
+      if (!contentPort) return false;
+      try {
+        contentPort.postMessage(msg);
+        return true;
+      } catch {
+        contentPort = null;
+        return false;
+      }
     }, syncToolbarUI = function() {
       const st = annotator.getState();
       annBorder.hidden = !st.active;
@@ -2619,30 +2818,185 @@
       toolName.textContent = st.tool === TOOLS.CIRCLE ? "Circle" : "Pen";
       colorDot.style.background = config.annotationColor;
       countSpan.textContent = `${st.count} ${st.count === 1 ? "item" : "items"}`;
-    }, updateDebugChip = function(nowMs) {
-      const show = Boolean(config.showDiagnostics);
-      debugChip.hidden = !show;
-      if (!show) return;
-      const connected = lastFrameRxMs > 0 && nowMs - lastFrameRxMs <= 1500;
-      const { x, y } = cursor.getScreenCoords();
-      const attached = host.isConnected && Boolean(cursor.el?.isConnected);
-      debugChip.textContent = connected ? `tracker connected / receiving ${rxMsgsPerSec} msgs/s / gesture: ${lastGestureLabel} / (${x}, ${y})` : `tracker waiting / receiving 0 msgs/s / overlay:${attached ? "ok" : "detached"}`;
+      chipAnnotateBtn.textContent = st.active ? "Annotate: ON" : "Annotate: OFF";
+      chipHudBtn.textContent = config.showDiagnostics ? "Latency HUD: ON" : "Latency HUD: OFF";
     }, triggerRealInputPause = function(reason, nowMs = performance.now()) {
       const durationMs = Math.max(1e3, Number(config.realInputPauseMs) || 5e3);
       pausedUntilMs = nowMs + durationMs;
       pauseReason = reason;
       cursor.hide();
       updatePauseUI(nowMs);
-    }, isRealInputPaused = function(nowMs = performance.now()) {
-      return nowMs < pausedUntilMs;
+    }, isInputPaused = function(nowMs = performance.now()) {
+      return manualPaused || nowMs < pausedUntilMs;
     }, updatePauseUI = function(nowMs) {
-      if (!isRealInputPaused(nowMs)) {
+      const paused = isInputPaused(nowMs);
+      chipToggleBtn.dataset.paused = paused ? "true" : "false";
+      chipPauseBtn.textContent = paused ? "Resume Cursor" : "Pause Cursor";
+      if (!paused) {
         if (!pausePill.hidden) pausePill.hidden = true;
+        chipLabel.textContent = chipPanel.hidden ? "Air Mouse \xB7 ON \u25BE" : "Air Mouse \xB7 ON \u25B4";
         return;
       }
-      const secs = Math.max(1, Math.ceil((pausedUntilMs - nowMs) / 1e3));
-      pauseLabel.textContent = `Air Mouse paused (${secs}s \xB7 ${pauseReason})`;
+      if (manualPaused) {
+        pauseLabel.textContent = "Air Mouse paused (manual)";
+        chipLabel.textContent = chipPanel.hidden ? "Air Mouse \xB7 PAUSED \u25BE" : "Air Mouse \xB7 PAUSED \u25B4";
+      } else {
+        const secs = Math.max(1, Math.ceil((pausedUntilMs - nowMs) / 1e3));
+        pauseLabel.textContent = `Air Mouse paused (${secs}s \xB7 ${pauseReason})`;
+        chipLabel.textContent = chipPanel.hidden ? `Air Mouse \xB7 PAUSED ${secs}s \u25BE` : `Air Mouse \xB7 PAUSED ${secs}s \u25B4`;
+      }
       pausePill.hidden = false;
+    }, updateDebugChip = function(nowMs) {
+      const show = Boolean(config.showDiagnostics);
+      debugChip.hidden = !show;
+      if (!show) return;
+      const connected = lastFrameRxMs > 0 && nowMs - lastFrameRxMs <= 2e3;
+      if (!connected && !extensionActive) {
+        debugLine1.textContent = "Air Mouse latency: tracker idle";
+        debugLine2.textContent = "cam -- | det -- | gest -- | sm -- | sw -- | cs -- | paint -- ms";
+        return;
+      }
+      const pauseTag = isInputPaused(nowMs) ? " [PAUSED]" : "";
+      debugLine1.textContent = `Air Mouse \xB7 ${trackerFps || rxMsgsPerSec} fps (paint ${renderFps}) \xB7 E2E ${emaTotalMs.toFixed(1)}ms \xB7 ${lastGestureLabel}${pauseTag}`;
+      debugLine2.textContent = `cam ${emaCamMs.toFixed(1)} | det ${emaDetMs.toFixed(1)} | gest ${emaGestMs.toFixed(1)} | sm ${emaSmMs.toFixed(1)} | sw ${emaSwHopMs.toFixed(1)} | cs ${(emaCsHopMs + emaCsProcMs).toFixed(1)} | paint ${emaPaintMs.toFixed(1)} ms`;
+    }, handleDeactivate = function() {
+      extensionActive = false;
+      chipWrap.hidden = true;
+      chipPanel.hidden = true;
+      pausePill.hidden = true;
+      manualPaused = false;
+      pausedUntilMs = 0;
+      lastFrameRxMs = 0;
+      rxMsgsPerSec = 0;
+      renderFps = 0;
+      trackerFps = 0;
+      pendingPaintFrame = null;
+      cursor.hide();
+      updateDebugChip(performance.now());
+    }, handleCompactFrame = function(msg) {
+      ensureHostAttached();
+      const rxPerfMs = performance.now();
+      const rxEpochMs = Date.now();
+      extensionActive = true;
+      rxMsgWindow += 1;
+      lastFrameRxMs = rxPerfMs;
+      chipWrap.hidden = false;
+      if (typeof msg.fps === "number") trackerFps = msg.fps;
+      if (Array.isArray(msg.st) && msg.st.length >= 4) {
+        emaCamMs = smoothAvg(emaCamMs, msg.st[0]);
+        emaDetMs = smoothAvg(emaDetMs, msg.st[1]);
+        emaGestMs = smoothAvg(emaGestMs, msg.st[2]);
+        emaSmMs = smoothAvg(emaSmMs, msg.st[3]);
+      }
+      if (typeof msg.ts === "number" && typeof msg.sw === "number") {
+        emaSwHopMs = smoothAvg(emaSwHopMs, Math.max(0, msg.sw - msg.ts));
+        emaCsHopMs = smoothAvg(emaCsHopMs, Math.max(0, rxEpochMs - msg.sw));
+      }
+      if (isInputPaused(rxPerfMs)) {
+        updatePauseUI(rxPerfMs);
+        if (config.showDiagnostics) updateDebugChip(rxPerfMs);
+        return;
+      }
+      updatePauseUI(rxPerfMs);
+      const pointerPresent = msg.g >= 0;
+      const pointerGesture = pointerPresent ? idToGesture(msg.g) : GESTURES.IDLE;
+      const pointerRawGesture = msg.rg >= 0 ? idToGesture(msg.rg) : pointerGesture;
+      const gestureChanged = msg.gc === 1;
+      const toolPresent = typeof msg.tg === "number" && msg.tg >= 0;
+      const toolGesture = toolPresent ? idToGesture(msg.tg) : GESTURES.IDLE;
+      pendingPaintFrame = {
+        rxPerfMs,
+        capEpochMs: typeof msg.cap === "number" ? msg.cap : msg.ts || 0
+      };
+      if (!pointerPresent) {
+        lastGestureLabel = "NO_HAND";
+        cursor.updateNoHand(rxPerfMs);
+      } else {
+        lastGestureLabel = pointerGesture;
+        const hasNorm = Number.isFinite(msg.x) && Number.isFinite(msg.y);
+        const hasRawMapped = Number.isFinite(msg.rx) && Number.isFinite(msg.ry);
+        cursor.update({
+          preSmoothedNorm: hasNorm ? { x: msg.x, y: msg.y } : null,
+          preMappedNorm: hasRawMapped ? { x: msg.rx, y: msg.ry } : null,
+          gesture: pointerGesture,
+          rawGesture: pointerRawGesture,
+          gestureChanged,
+          timestampMs: rxPerfMs
+        });
+      }
+      const annState = annotator.update({
+        cursorPos: cursor.getExactScreenCoords(),
+        pointerGesture,
+        pointerRawGesture,
+        pointerPresent,
+        toolGesture,
+        toolPresent,
+        timestampMs: rxPerfMs
+      });
+      cursor.setAnnotationState({
+        active: annState.active,
+        tool: annState.tool,
+        isDrawing: annState.isDrawing,
+        liveRadiusPx: annState.liveRadiusPx,
+        color: config.annotationColor,
+        charge: annState.charge
+      });
+      const procMs = performance.now() - rxPerfMs;
+      emaCsProcMs = smoothAvg(emaCsProcMs, procMs);
+      if (config.showDiagnostics) {
+        updateDebugChip(rxPerfMs);
+      }
+    }, handlePortMessage = function(message) {
+      if (!message) return;
+      if (message.t === "F") {
+        handleCompactFrame(message);
+        return;
+      }
+      if (message.type === "AIR_MOUSE_SETTINGS" && message.settings) {
+        Object.assign(config, message.settings);
+        if (!config.aimAssistEnabled || !config.aimAssistVisualEnabled) {
+          cursor.aimAssist.clearVisualHighlight();
+        }
+        syncToolbarUI();
+        updateDebugChip(performance.now());
+        return;
+      }
+      if (message.type === "AIR_MOUSE_ACTIVE") {
+        extensionActive = Boolean(message.enabled);
+        chipWrap.hidden = !extensionActive;
+        if (!extensionActive) {
+          handleDeactivate();
+        } else {
+          updatePauseUI(performance.now());
+        }
+        return;
+      }
+      if (message.type === "AIR_MOUSE_DEACTIVATE") {
+        handleDeactivate();
+      }
+    }, connectContentPort = function() {
+      if (contentPort) return;
+      try {
+        const port = chrome.runtime.connect({ name: "air-mouse-content" });
+        contentPort = port;
+        portReconnectDelayMs = 300;
+        port.onMessage.addListener(handlePortMessage);
+        port.onDisconnect.addListener(() => {
+          if (contentPort === port) contentPort = null;
+          schedulePortReconnect();
+        });
+      } catch {
+        schedulePortReconnect();
+      }
+    }, schedulePortReconnect = function() {
+      if (portReconnectTimer !== null) return;
+      portReconnectTimer = setTimeout(() => {
+        portReconnectTimer = null;
+        portReconnectDelayMs = Math.min(4e3, portReconnectDelayMs * 1.8);
+        if (chrome.runtime?.id) {
+          connectContentPort();
+        }
+      }, portReconnectDelayMs);
     };
     window.__airMouseContentLoaded = true;
     const config = { ...DEFAULT_CONFIG };
@@ -2667,49 +3021,125 @@
     const shadowRoot = host.attachShadow({ mode: "open" });
     const uiStyle = document.createElement("style");
     uiStyle.textContent = `
-    .am-cam-pill {
+    .am-chip-wrap {
       position: fixed;
       right: 14px;
       bottom: 14px;
       z-index: 2147483646;
+      display: flex;
+      flex-direction: column;
+      align-items: flex-end;
+      gap: 6px;
+      pointer-events: none;
+      font-family: Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+    }
+    .am-chip-wrap[hidden] { display: none; }
+    .am-chip-panel {
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+      min-width: 158px;
+      padding: 7px;
+      border-radius: 12px;
+      background: rgba(15, 23, 42, 0.95);
+      border: 1px solid rgba(56, 189, 248, 0.45);
+      box-shadow: 0 14px 36px rgba(2, 6, 23, 0.62);
+      pointer-events: auto;
+    }
+    .am-chip-panel[hidden] { display: none; }
+    .am-chip-action {
+      appearance: none;
+      border: 1px solid rgba(148, 163, 184, 0.25);
+      background: rgba(30, 41, 59, 0.9);
+      color: #f1f5f9;
+      padding: 7px 10px;
+      border-radius: 8px;
+      font: 600 11.5px/1.1 Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+      text-align: left;
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      transition: background-color 100ms ease, border-color 100ms ease;
+    }
+    .am-chip-action:hover,
+    .am-chip-action[data-air-hover="true"] {
+      background: rgba(56, 189, 248, 0.24);
+      border-color: rgba(56, 189, 248, 0.7);
+      color: #ffffff;
+    }
+    .am-chip-action--danger {
+      background: rgba(153, 27, 27, 0.75);
+      border-color: rgba(248, 113, 113, 0.55);
+      color: #fee2e2;
+    }
+    .am-chip-action--danger:hover,
+    .am-chip-action--danger[data-air-hover="true"] {
+      background: rgba(220, 38, 38, 0.92);
+      border-color: #fca5a5;
+    }
+    .am-chip-toggle {
+      appearance: none;
       display: inline-flex;
       align-items: center;
       gap: 7px;
-      padding: 5px 11px;
+      padding: 6px 12px;
       border-radius: 999px;
-      background: rgba(15, 23, 42, 0.88);
-      border: 1px solid rgba(56, 189, 248, 0.5);
+      background: rgba(15, 23, 42, 0.92);
+      border: 1px solid rgba(56, 189, 248, 0.55);
       color: #e0f2fe;
-      font: 600 11px/1 Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
-      box-shadow: 0 6px 20px rgba(2, 6, 23, 0.45);
-      pointer-events: none;
+      font: 600 11.5px/1 Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+      box-shadow: 0 6px 20px rgba(2, 6, 23, 0.5);
+      cursor: pointer;
+      pointer-events: auto;
+      transition: background-color 110ms ease, border-color 110ms ease;
     }
-    .am-cam-pill[hidden] { display: none; }
+    .am-chip-toggle:hover,
+    .am-chip-toggle[data-air-hover="true"] {
+      background: rgba(30, 41, 59, 0.96);
+      border-color: #38bdf8;
+    }
+    .am-chip-toggle[data-paused="true"] {
+      border-color: rgba(245, 158, 11, 0.75);
+      color: #fde68a;
+    }
     .am-cam-dot {
       width: 7px;
       height: 7px;
       border-radius: 50%;
       background: #22c55e;
       box-shadow: 0 0 8px #22c55e;
+      flex-shrink: 0;
+    }
+    .am-chip-toggle[data-paused="true"] .am-cam-dot {
+      background: #f59e0b;
+      box-shadow: 0 0 8px #f59e0b;
     }
     .am-debug-chip {
       position: fixed;
       left: 14px;
       bottom: 14px;
       z-index: 2147483646;
-      display: inline-flex;
-      align-items: center;
-      gap: 8px;
-      padding: 6px 11px;
-      border-radius: 8px;
-      background: rgba(2, 6, 23, 0.9);
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+      padding: 7px 11px;
+      border-radius: 9px;
+      background: rgba(2, 6, 23, 0.92);
       border: 1px solid rgba(56, 189, 248, 0.55);
       color: #bae6fd;
-      font: 600 11px/1.2 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font: 600 11px/1.3 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
       box-shadow: 0 8px 24px rgba(2, 6, 23, 0.55);
       pointer-events: none;
+      white-space: pre;
     }
     .am-debug-chip[hidden] { display: none; }
+    .am-debug-sub {
+      color: #7dd3fc;
+      font-weight: 500;
+      font-size: 10.5px;
+    }
     .am-pause-pill {
       position: fixed;
       top: 14px;
@@ -2718,21 +3148,22 @@
       display: inline-flex;
       align-items: center;
       gap: 7px;
-      padding: 6px 12px;
+      padding: 7px 13px;
       border-radius: 999px;
-      background: rgba(15, 23, 42, 0.92);
-      border: 1px solid rgba(245, 158, 11, 0.65);
+      background: rgba(15, 23, 42, 0.94);
+      border: 1.5px solid rgba(245, 158, 11, 0.78);
       color: #fde68a;
-      font: 600 11.5px/1 Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+      font: 600 12px/1 Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
       box-shadow: 0 8px 24px rgba(2, 6, 23, 0.55);
       pointer-events: none;
     }
     .am-pause-pill[hidden] { display: none; }
     .am-pause-dot {
-      width: 7px;
-      height: 7px;
+      width: 8px;
+      height: 8px;
       border-radius: 50%;
       background: #f59e0b;
+      box-shadow: 0 0 8px #f59e0b;
     }
     .am-border {
       position: fixed;
@@ -2794,7 +3225,8 @@
       font: 600 11px/1 Inter, sans-serif;
       cursor: pointer;
     }
-    .am-btn:hover { background: rgba(51, 65, 85, 0.95); }
+    .am-btn:hover,
+    .am-btn[data-air-hover="true"] { background: rgba(51, 65, 85, 0.95); }
     .am-btn--exit {
       background: #dc2626;
       border-color: #f87171;
@@ -2802,19 +3234,54 @@
     }
   `;
     shadowRoot.appendChild(uiStyle);
-    const camPill = document.createElement("div");
-    camPill.className = "am-cam-pill";
-    camPill.hidden = true;
+    const chipWrap = document.createElement("div");
+    chipWrap.className = "am-chip-wrap";
+    chipWrap.hidden = true;
+    const chipPanel = document.createElement("div");
+    chipPanel.className = "am-chip-panel";
+    chipPanel.hidden = true;
+    const chipPauseBtn = document.createElement("button");
+    chipPauseBtn.type = "button";
+    chipPauseBtn.className = "am-chip-action";
+    chipPauseBtn.dataset.airMenuInteractive = "true";
+    chipPauseBtn.textContent = "Pause Cursor";
+    const chipAnnotateBtn = document.createElement("button");
+    chipAnnotateBtn.type = "button";
+    chipAnnotateBtn.className = "am-chip-action";
+    chipAnnotateBtn.dataset.airMenuInteractive = "true";
+    chipAnnotateBtn.textContent = "Annotate: OFF";
+    const chipHudBtn = document.createElement("button");
+    chipHudBtn.type = "button";
+    chipHudBtn.className = "am-chip-action";
+    chipHudBtn.dataset.airMenuInteractive = "true";
+    chipHudBtn.textContent = "Latency HUD: OFF";
+    const chipOffBtn = document.createElement("button");
+    chipOffBtn.type = "button";
+    chipOffBtn.className = "am-chip-action am-chip-action--danger";
+    chipOffBtn.dataset.airMenuInteractive = "true";
+    chipOffBtn.textContent = "Turn Air Mouse OFF";
+    chipPanel.append(chipPauseBtn, chipAnnotateBtn, chipHudBtn, chipOffBtn);
+    const chipToggleBtn = document.createElement("button");
+    chipToggleBtn.type = "button";
+    chipToggleBtn.className = "am-chip-toggle";
+    chipToggleBtn.dataset.airMenuInteractive = "true";
+    chipToggleBtn.dataset.paused = "false";
     const camDot = document.createElement("span");
     camDot.className = "am-cam-dot";
-    const camLabel = document.createElement("span");
-    camLabel.textContent = "Air Mouse Camera Active";
-    camPill.append(camDot, camLabel);
-    shadowRoot.appendChild(camPill);
+    const chipLabel = document.createElement("span");
+    chipLabel.textContent = "Air Mouse \xB7 ON \u25BE";
+    chipToggleBtn.append(camDot, chipLabel);
+    chipWrap.append(chipPanel, chipToggleBtn);
+    shadowRoot.appendChild(chipWrap);
     const debugChip = document.createElement("div");
     debugChip.className = "am-debug-chip";
     debugChip.hidden = true;
-    debugChip.textContent = "Air Mouse debug: waiting for tracker...";
+    const debugLine1 = document.createElement("div");
+    debugLine1.textContent = "Air Mouse latency: waiting for tracker...";
+    const debugLine2 = document.createElement("div");
+    debugLine2.className = "am-debug-sub";
+    debugLine2.textContent = "cam -- | det -- | gest -- | sm -- | sw -- | cs -- | paint -- ms";
+    debugChip.append(debugLine1, debugLine2);
     shadowRoot.appendChild(debugChip);
     const pausePill = document.createElement("div");
     pausePill.className = "am-pause-pill";
@@ -2848,28 +3315,77 @@
     const undoBtn = document.createElement("button");
     undoBtn.type = "button";
     undoBtn.className = "am-btn";
+    undoBtn.dataset.airMenuInteractive = "true";
     undoBtn.textContent = "Undo";
     const clearBtn = document.createElement("button");
     clearBtn.type = "button";
     clearBtn.className = "am-btn";
+    clearBtn.dataset.airMenuInteractive = "true";
     clearBtn.textContent = "Clear All";
     const exitBtn = document.createElement("button");
     exitBtn.type = "button";
     exitBtn.className = "am-btn am-btn--exit";
+    exitBtn.dataset.airMenuInteractive = "true";
     exitBtn.textContent = "Exit";
     annToolbar.append(pulseDot, statusStrong, toolPill, countSpan, undoBtn, clearBtn, exitBtn);
     shadowRoot.append(annBorder, annToolbar);
+    let contentPort = null;
+    let portReconnectTimer = null;
+    let portReconnectDelayMs = 300;
+    let extensionActive = false;
+    const EMA = 0.2;
+    const smoothAvg = (prev, val) => prev === 0 ? val : prev * (1 - EMA) + val * EMA;
+    let emaCamMs = 0;
+    let emaDetMs = 0;
+    let emaGestMs = 0;
+    let emaSmMs = 0;
+    let emaSwHopMs = 0;
+    let emaCsHopMs = 0;
+    let emaCsProcMs = 0;
+    let emaPaintMs = 0;
+    let emaTotalMs = 0;
+    let pendingPaintFrame = null;
+    let trackerFps = 0;
+    let renderFramesWindow = 0;
+    let renderFps = 0;
+    let renderWindowStartMs = performance.now();
+    let rxMsgWindow = 0;
+    let rxMsgsPerSec = 0;
+    let rxWindowStartMs = performance.now();
+    let lastFrameRxMs = 0;
+    let lastGestureLabel = "NO_HAND";
     const cursor = new VirtualCursor(config, null, {
       root: shadowRoot,
       onOpenLink: (url) => {
-        chrome.runtime.sendMessage({ type: "OPEN_LINK_NEW_TAB", url }).catch(() => {
-        });
+        if (!postToSW({ type: "OPEN_LINK_NEW_TAB", url })) {
+          chrome.runtime.sendMessage({ type: "OPEN_LINK_NEW_TAB", url }).catch(() => {
+          });
+        }
+      },
+      onPaint: (rafNow) => {
+        renderFramesWindow += 1;
+        const elapsed = rafNow - renderWindowStartMs;
+        if (elapsed >= 500) {
+          renderFps = Math.round(renderFramesWindow * 1e3 / elapsed);
+          renderFramesWindow = 0;
+          renderWindowStartMs = rafNow;
+        }
+        if (pendingPaintFrame) {
+          const paintMs = Math.max(0, rafNow - pendingPaintFrame.rxPerfMs);
+          emaPaintMs = smoothAvg(emaPaintMs, paintMs);
+          const wallTotal = pendingPaintFrame.capEpochMs > 0 ? Math.max(0, Date.now() - pendingPaintFrame.capEpochMs) : 0;
+          const stageSum = emaCamMs + emaDetMs + emaGestMs + emaSmMs + emaSwHopMs + emaCsHopMs + emaCsProcMs + paintMs;
+          const totalSample = wallTotal > 0 && wallTotal < 500 ? wallTotal : stageSum;
+          emaTotalMs = smoothAvg(emaTotalMs, totalSample);
+          pendingPaintFrame = null;
+        }
       }
     });
     const annotator = new AnnotationOverlay({
       config,
       root: shadowRoot,
       onModeChange: (active) => {
+        postToSW({ type: "ANNOTATION_MODE", active });
         cursor.setAnnotationState({
           active,
           tool: annotator.tool,
@@ -2895,22 +3411,50 @@
     undoBtn.addEventListener("click", () => annotator.undo("toolbar"));
     clearBtn.addEventListener("click", () => annotator.clear("toolbar"));
     exitBtn.addEventListener("click", () => annotator.exit("toolbar"));
-    let rxMsgWindow = 0;
-    let rxMsgsPerSec = 0;
-    let rxWindowStartMs = performance.now();
-    let lastFrameRxMs = 0;
-    let lastGestureLabel = "NO_HAND";
     let pausedUntilMs = 0;
+    let manualPaused = false;
     let pauseReason = "";
-    let realMoveStartMs = 0;
-    let lastRealMoveMs = 0;
     let lastRealMoveX = null;
     let lastRealMoveY = null;
+    chipToggleBtn.addEventListener("click", () => {
+      chipPanel.hidden = !chipPanel.hidden;
+      updatePauseUI(performance.now());
+    });
+    chipPauseBtn.addEventListener("click", () => {
+      const now = performance.now();
+      if (isInputPaused(now)) {
+        manualPaused = false;
+        pausedUntilMs = 0;
+      } else {
+        manualPaused = true;
+        cursor.hide();
+      }
+      chipPanel.hidden = true;
+      updatePauseUI(now);
+    });
+    chipAnnotateBtn.addEventListener("click", () => {
+      annotator.toggle("chip");
+      chipPanel.hidden = true;
+    });
+    chipHudBtn.addEventListener("click", () => {
+      config.showDiagnostics = !config.showDiagnostics;
+      postToSW({ type: "SET_DIAGNOSTICS", enabled: config.showDiagnostics });
+      syncToolbarUI();
+      updateDebugChip(performance.now());
+      chipPanel.hidden = true;
+    });
+    chipOffBtn.addEventListener("click", () => {
+      chipPanel.hidden = true;
+      if (!postToSW({ type: "SET_ENABLED", enabled: false })) {
+        chrome.runtime.sendMessage({ type: "SET_ENABLED", enabled: false }).catch(() => {
+        });
+      }
+    });
     window.addEventListener(
       "keydown",
       (e) => {
         if (!e.isTrusted || isSyntheticEvent(e)) return;
-        if (e.key === "Escape" && lastFrameRxMs > 0) {
+        if (e.key === "Escape" && (extensionActive || lastFrameRxMs > 0)) {
           triggerRealInputPause("Esc");
         }
       },
@@ -2921,31 +3465,31 @@
       (e) => {
         if (!e.isTrusted || isSyntheticEvent(e)) return;
         const now = performance.now();
-        if (lastRealMoveX !== null && Math.hypot(e.clientX - lastRealMoveX, e.clientY - lastRealMoveY) < 2) {
+        if (lastRealMoveX !== null && Math.hypot(e.clientX - lastRealMoveX, e.clientY - lastRealMoveY) < 2.5) {
           return;
         }
         lastRealMoveX = e.clientX;
         lastRealMoveY = e.clientY;
-        if (isRealInputPaused(now)) {
-          triggerRealInputPause("mouse", now);
-          return;
-        }
-        if (lastFrameRxMs === 0 || now - lastFrameRxMs > 2e3) {
-          realMoveStartMs = 0;
-          lastRealMoveMs = 0;
-          return;
-        }
-        const thresholdMs = Math.max(100, Number(config.realMouseMovePauseMs) || 300);
-        if (lastRealMoveMs === 0 || now - lastRealMoveMs > 300) {
-          realMoveStartMs = now;
-        }
-        lastRealMoveMs = now;
-        if (now - realMoveStartMs >= thresholdMs) {
+        if (extensionActive || lastFrameRxMs > 0 && now - lastFrameRxMs <= 2500) {
           triggerRealInputPause("mouse", now);
         }
       },
       { passive: true }
     );
+    window.addEventListener(
+      "mousedown",
+      (e) => {
+        if (!e.isTrusted || isSyntheticEvent(e)) return;
+        const now = performance.now();
+        if (extensionActive || lastFrameRxMs > 0 && now - lastFrameRxMs <= 2500) {
+          const path = typeof e.composedPath === "function" ? e.composedPath() : [];
+          if (path.includes(chipPauseBtn)) return;
+          triggerRealInputPause("mouse", now);
+        }
+      },
+      { passive: true }
+    );
+    let lastSwLatencyPostMs = 0;
     setInterval(() => {
       const now = performance.now();
       const elapsed = now - rxWindowStartMs;
@@ -2953,104 +3497,36 @@
         rxMsgsPerSec = Math.round(rxMsgWindow * 1e3 / Math.max(250, elapsed));
         rxMsgWindow = 0;
         rxWindowStartMs = now;
-        if (config.showDiagnostics) {
-          const { x, y } = cursor.getScreenCoords();
-          const attached = host.isConnected && Boolean(cursor.el?.isConnected);
-          console.info(
-            `[Air Mouse Content] rx=${rxMsgsPerSec}/s | gesture=${lastGestureLabel} | viewport=(${x}, ${y}) | overlayAttached=${attached} | paused=${isRealInputPaused(now)}`
-          );
-        }
       }
-      updatePauseUI(now);
+      if (now - renderWindowStartMs > 1200) {
+        renderFps = 0;
+        renderFramesWindow = 0;
+        renderWindowStartMs = now;
+      }
+      if (extensionActive) {
+        updatePauseUI(now);
+      }
       updateDebugChip(now);
+      if (extensionActive && now - lastSwLatencyPostMs >= 1e3) {
+        lastSwLatencyPostMs = now;
+        postToSW({
+          type: "CONTENT_LATENCY",
+          latency: {
+            contentHopMs: Number(emaCsHopMs.toFixed(1)),
+            contentProcMs: Number((emaCsHopMs + emaCsProcMs).toFixed(1)),
+            paintMs: Number(emaPaintMs.toFixed(1)),
+            totalMs: Number(emaTotalMs.toFixed(1)),
+            renderFps
+          }
+        });
+      }
     }, 500);
     chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
       if (!message) return false;
-      if (message.type === "AIR_MOUSE_SETTINGS" && message.settings) {
-        Object.assign(config, message.settings);
-        if (!config.aimAssistEnabled || !config.aimAssistVisualEnabled) {
-          cursor.aimAssist.clearVisualHighlight();
-        }
-        syncToolbarUI();
-        updateDebugChip(performance.now());
-        sendResponse({ ok: true });
-        return false;
-      }
-      if (message.type === "AIR_MOUSE_DEACTIVATE") {
-        camPill.hidden = true;
-        pausePill.hidden = true;
-        pausedUntilMs = 0;
-        lastFrameRxMs = 0;
-        rxMsgsPerSec = 0;
-        cursor.hide();
-        updateDebugChip(performance.now());
-        sendResponse({ ok: true });
-        return false;
-      }
-      if (message.type === "AIR_MOUSE_FRAME" && message.payload) {
-        ensureHostAttached();
-        const nowMs = performance.now();
-        rxMsgWindow += 1;
-        lastFrameRxMs = nowMs;
-        camPill.hidden = false;
-        if (isRealInputPaused(nowMs)) {
-          updatePauseUI(nowMs);
-          if (config.showDiagnostics) updateDebugChip(nowMs);
-          sendResponse({ ok: true, paused: true });
-          return false;
-        }
-        updatePauseUI(nowMs);
-        const { pointer, tool } = message.payload;
-        if (!pointer?.present) {
-          lastGestureLabel = "NO_HAND";
-          cursor.updateNoHand(nowMs);
-        } else {
-          lastGestureLabel = pointer.gesture || GESTURES.IDLE;
-          const hasNorm = Number.isFinite(pointer.normX) && Number.isFinite(pointer.normY);
-          cursor.update({
-            tip: pointer.tip,
-            preSmoothedNorm: hasNorm ? { x: pointer.normX, y: pointer.normY } : null,
-            gesture: pointer.gesture,
-            rawGesture: pointer.rawGesture,
-            gestureChanged: Boolean(pointer.changed),
-            timestampMs: nowMs
-          });
-        }
-        const annState = annotator.update({
-          cursorPos: cursor.getExactScreenCoords(),
-          pointerGesture: pointer?.present ? pointer.gesture : GESTURES.IDLE,
-          pointerRawGesture: pointer?.present ? pointer.rawGesture : GESTURES.IDLE,
-          pointerPresent: Boolean(pointer?.present),
-          toolGesture: tool?.present ? tool.gesture : GESTURES.IDLE,
-          toolPresent: Boolean(tool?.present),
-          timestampMs: nowMs
-        });
-        cursor.setAnnotationState({
-          active: annState.active,
-          tool: annState.tool,
-          isDrawing: annState.isDrawing,
-          liveRadiusPx: annState.liveRadiusPx,
-          color: config.annotationColor,
-          charge: annState.charge
-        });
-        if (config.showDiagnostics) {
-          updateDebugChip(nowMs);
-        }
-        sendResponse({ ok: true });
-        return false;
-      }
+      handlePortMessage(message);
+      sendResponse({ ok: true });
       return false;
     });
-    (async () => {
-      try {
-        const res = await chrome.runtime.sendMessage({ type: "CONTENT_READY" });
-        if (res?.settings) {
-          Object.assign(config, res.settings);
-          syncToolbarUI();
-          updateDebugChip(performance.now());
-        }
-      } catch {
-      }
-    })();
+    connectContentPort();
   }
 })();

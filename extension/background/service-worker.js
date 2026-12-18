@@ -2,21 +2,23 @@
  * extension/background/service-worker.js — Manifest V3 background coordinator.
  *
  * Key guarantees:
- * - Persistent chrome.runtime.connect port ('air-mouse-tracker') + 20s heartbeat.
- * - Strictly targets the active tab of the focused NORMAL browser window,
- *   re-resolving on tab activation, window focus changes, and stale/restricted states.
- * - Programmatically injects content/content.bundle.js into already-open tabs on
- *   install/update AND retries once on sendMessage failure when no receiver exists.
- * - Skips restricted pages (chrome://, Web Store, etc.) quietly with a clear badge
- *   & popup notice ("Air Mouse can't run on this page").
- * - Per-second SW hop diagnostics (rx/s, sendOk/s, sendFail/s, active tab, lastError).
+ * - NO chrome.action.onClicked listener (preserves action.default_popup).
+ * - Tracking runs strictly in the hidden chrome.offscreen document (never spawns a
+ *   visible popup window that steals focus or blocks Chrome's UI thread).
+ * - Persistent chrome.runtime.connect ports on BOTH hops:
+ *     1. offscreen -> SW ('air-mouse-tracker')
+ *     2. content script -> SW ('air-mouse-content')
+ *   Zero per-frame chrome.tabs.sendMessage overhead!
+ * - Side Panel fallback control surface openable via toolbar action context menu,
+ *   keyboard shortcut (Alt+Shift+S), or button inside the popup.
+ * - Dynamic numHands switching: 1 hand by default, 2 only while annotation mode is active.
  */
 
 import { DEFAULT_CONFIG } from '../shared/config.js';
 
 const OFFSCREEN_URL = 'offscreen/offscreen.html';
-const WINDOW_TRACKER_URL = 'offscreen/offscreen.html?mode=window';
 const SETUP_URL = 'setup/setup.html';
+const SIDE_PANEL_MENU_ID = 'open-air-mouse-side-panel';
 const INJECT_RETRY_COOLDOWN_MS = 1500;
 
 let trackerPort = null;
@@ -26,10 +28,14 @@ let cachedActiveTabUrl = null;
 let lastActiveTabCheckMs = 0;
 let cachedShowDiagnostics = false;
 let lastBadgeKey = null;
-const lastInjectAttemptByTab = new Map();
-const popupPorts = new Set();
 
-// Per-second SW hop counters
+const lastInjectAttemptByTab = new Map();
+const contentPortsByTab = new Map();
+const annotationActiveByTab = new Map();
+const toolbarPopupPorts = new Set();
+const sidepanelPorts = new Set();
+
+// Per-second SW hop counters & latency telemetry
 let swRxWindow = 0;
 let swSendOkWindow = 0;
 let swSendFailWindow = 0;
@@ -39,6 +45,8 @@ let swSendOkPerSec = 0;
 let swSendFailPerSec = 0;
 let lastSendError = null;
 let latestDiagnostics = null;
+let latestContentLatency = null;
+let emaSwHopMs = 0;
 
 function isRestrictedUrl(url) {
   if (!url || typeof url !== 'string') return true;
@@ -46,6 +54,10 @@ function isRestrictedUrl(url) {
   if (/^https?:\/\/chromewebstore\.google\.com(\/|$)/i.test(url)) return true;
   if (/^https?:\/\/chrome\.google\.com\/webstore(\/|$)/i.test(url)) return true;
   return false;
+}
+
+function hasAnyPreviewConsumer() {
+  return toolbarPopupPorts.size > 0 || sidepanelPorts.size > 0;
 }
 
 function flushSwCountersIfDue(force = false) {
@@ -64,7 +76,7 @@ function flushSwCountersIfDue(force = false) {
 
   if (cachedShowDiagnostics) {
     console.info(
-      `[Air Mouse SW] rx=${swRxPerSec}/s | sendOk=${swSendOkPerSec}/s fail=${swSendFailPerSec}/s | tab=${cachedActiveTabId ?? 'none'} ${cachedActiveTabUrl || '(none)'} | lastErr=${lastSendError || 'none'}`
+      `[Air Mouse SW] rx=${swRxPerSec}/s | portSendOk=${swSendOkPerSec}/s fail=${swSendFailPerSec}/s | swHop=${emaSwHopMs.toFixed(1)}ms | tab=${cachedActiveTabId ?? 'none'} | lastErr=${lastSendError || 'none'}`
     );
   }
 }
@@ -77,10 +89,13 @@ function getSwStats() {
     swRxPerSec,
     relayedPerSec: swSendOkPerSec,
     swSendFailPerSec,
+    swHopMs: Number(emaSwHopMs.toFixed(1)),
     activeTabId: cachedActiveTabId,
     activeTabUrl: cachedActiveTabUrl || '(none)',
     activeTabRestricted: isRestrictedUrl(cachedActiveTabUrl),
+    contentPortConnected: Boolean(cachedActiveTabId && contentPortsByTab.has(cachedActiveTabId)),
     lastSendError: lastSendError || null,
+    contentLatency: latestContentLatency,
   };
 }
 
@@ -107,7 +122,7 @@ async function getRuntimeState() {
     status: data.status || 'idle',
     lastError: data.lastError || null,
     lastErrorCode: data.lastErrorCode || null,
-    activeHostMode: data.activeHostMode || 'offscreen',
+    activeHostMode: 'offscreen',
     activeTabRestricted: Boolean(data.activeTabRestricted),
   };
 }
@@ -120,7 +135,7 @@ async function setBadge(enabled, { error = false, restricted = false } = {}) {
     if (error) {
       await chrome.action.setBadgeText({ text: '!' });
       await chrome.action.setBadgeBackgroundColor({ color: '#ef4444' });
-      await chrome.action.setTitle({ title: 'Air Mouse — Error (open popup for details)' });
+      await chrome.action.setTitle({ title: 'Air Mouse — Error (open popup or side panel)' });
       return;
     }
     if (enabled && restricted) {
@@ -156,17 +171,29 @@ function sendToTracker(msg) {
   return false;
 }
 
-function broadcastToPopups(msg) {
-  for (const port of popupPorts) {
+function broadcastToUiPorts(msg) {
+  for (const port of toolbarPopupPorts) {
     try {
       port.postMessage(msg);
     } catch {
-      popupPorts.delete(port);
+      toolbarPopupPorts.delete(port);
+    }
+  }
+  for (const port of sidepanelPorts) {
+    try {
+      port.postMessage(msg);
+    } catch {
+      sidepanelPorts.delete(port);
     }
   }
 }
 
-// --- Offscreen Document & Popup-Window Host Management ---
+function syncTrackerNumHands() {
+  const activeAnn = Boolean(cachedActiveTabId && annotationActiveByTab.get(cachedActiveTabId));
+  sendToTracker({ type: 'OFFSCREEN_SET_NUM_HANDS', numHands: activeAnn ? 2 : 1 });
+}
+
+// --- Offscreen Document Management (Sole Tracker Host — Never Spawns Popup Windows) ---
 
 async function hasOffscreenDocument() {
   if (typeof chrome.runtime.getContexts === 'function') {
@@ -214,47 +241,7 @@ async function closeOffscreenDocument() {
   }
 }
 
-async function getTrackerWindowId() {
-  const { trackerWindowId = null } = await chrome.storage.session.get('trackerWindowId');
-  if (!trackerWindowId) return null;
-  try {
-    const win = await chrome.windows.get(trackerWindowId);
-    return win?.id ?? null;
-  } catch {
-    await chrome.storage.session.set({ trackerWindowId: null });
-    return null;
-  }
-}
-
-async function ensureTrackerWindow() {
-  const existingId = await getTrackerWindowId();
-  if (existingId) return existingId;
-
-  console.info('[Air Mouse SW] Opening 320x240 unfocused tracker popup window');
-  const win = await chrome.windows.create({
-    url: chrome.runtime.getURL(WINDOW_TRACKER_URL),
-    type: 'popup',
-    width: 320,
-    height: 240,
-    focused: false,
-  });
-  await chrome.storage.session.set({ trackerWindowId: win?.id ?? null });
-  return win?.id ?? null;
-}
-
-async function closeTrackerWindow() {
-  const winId = await getTrackerWindowId();
-  if (!winId) return;
-  sendToTracker({ type: 'OFFSCREEN_STOP' });
-  await chrome.storage.session.set({ trackerWindowId: null });
-  try {
-    await chrome.windows.remove(winId);
-  } catch {
-    // Already closed
-  }
-}
-
-// --- Active Tab Resolution & Robust Injection ---
+// --- Active Tab Resolution & Content Port Delivery ---
 
 async function updateRestrictedIndicator(tabUrl) {
   const restricted = isRestrictedUrl(tabUrl);
@@ -267,21 +254,15 @@ async function updateRestrictedIndicator(tabUrl) {
   }
 }
 
-/**
- * Always resolves the active tab of the focused NORMAL browser window
- * (ignoring extension popups, DevTools windows, and the 320x240 tracker popup).
- */
 async function refreshActiveTab() {
   lastActiveTabCheckMs = Date.now();
-  const trackerWinId = await getTrackerWindowId();
 
-  // 1. Prefer the last-focused NORMAL browser window
   try {
     const win = await chrome.windows.getLastFocused({
       populate: true,
       windowTypes: ['normal'],
     });
-    if (win && win.id !== trackerWinId) {
+    if (win) {
       const activeTab = win.tabs?.find((t) => t.active);
       if (activeTab) {
         cachedActiveTabId = activeTab.id;
@@ -294,13 +275,9 @@ async function refreshActiveTab() {
     // Fallback below
   }
 
-  // 2. Fallback: query active tabs across normal windows
   try {
     const tabs = await chrome.tabs.query({ active: true, windowType: 'normal' });
-    const candidate =
-      tabs.find((t) => t.windowId !== trackerWinId && !isRestrictedUrl(t.url)) ||
-      tabs.find((t) => t.windowId !== trackerWinId) ||
-      null;
+    const candidate = tabs.find((t) => !isRestrictedUrl(t.url)) || tabs[0] || null;
     cachedActiveTabId = candidate?.id ?? null;
     cachedActiveTabUrl = candidate?.url ?? null;
     await updateRestrictedIndicator(cachedActiveTabUrl);
@@ -332,10 +309,6 @@ async function injectContentScriptIntoTab(tabId, tabUrl) {
   }
 }
 
-/**
- * Inject content script into all already-open http/https tabs on install or update
- * so users do not need to reload existing tabs.
- */
 async function injectIntoOpenTabs() {
   try {
     const tabs = await chrome.tabs.query({ url: ['http://*/*', 'https://*/*'] });
@@ -348,57 +321,50 @@ async function injectIntoOpenTabs() {
   }
 }
 
-async function sendToTabSafe(tabId, tabUrl, message, allowLazyInject = false) {
+/**
+ * Fast-path port delivery to a tab's content script (zero per-frame await/IPC channel setup).
+ * If no port is connected yet on a valid http/https tab, lazily injects the content script
+ * on a cooldown so the port connects automatically.
+ */
+function postToContentTab(tabId, tabUrl, message, allowLazyInject = false) {
   if (!tabId || isRestrictedUrl(tabUrl)) return false;
 
-  try {
-    await chrome.tabs.sendMessage(tabId, message);
-    lastSendError = null;
-    return true;
-  } catch (err) {
-    const errMsg = String(err?.message || err || 'Unknown sendMessage error');
-    lastSendError = errMsg;
-
-    const missingReceiver =
-      errMsg.includes('Receiving end does not exist') ||
-      errMsg.includes('Could not establish connection');
-
-    if (allowLazyInject && missingReceiver) {
-      const now = Date.now();
-      const prevAttempt = lastInjectAttemptByTab.get(tabId) || 0;
-      if (now - prevAttempt >= INJECT_RETRY_COOLDOWN_MS) {
-        lastInjectAttemptByTab.set(tabId, now);
-        const injected = await injectContentScriptIntoTab(tabId, tabUrl);
-        if (injected) {
-          try {
-            const settings = await getSettings();
-            await chrome.tabs.sendMessage(tabId, { type: 'AIR_MOUSE_SETTINGS', settings });
-            await chrome.tabs.sendMessage(tabId, message);
-            lastSendError = null;
-            return true;
-          } catch (retryErr) {
-            lastSendError = `retry failed: ${retryErr?.message || retryErr}`;
-            if (cachedShowDiagnostics) {
-              console.warn(`[Air Mouse SW] sendMessage retry failed on tab ${tabId}:`, lastSendError);
-            }
-          }
-        }
-      }
-    } else if (cachedShowDiagnostics) {
-      console.warn(`[Air Mouse SW] sendMessage failed on tab ${tabId} (${tabUrl}):`, errMsg);
+  const port = contentPortsByTab.get(tabId);
+  if (port) {
+    try {
+      port.postMessage(message);
+      lastSendError = null;
+      return true;
+    } catch (err) {
+      contentPortsByTab.delete(tabId);
+      lastSendError = String(err?.message || err || 'Content port post failed');
     }
-
-    return false;
   }
+
+  if (allowLazyInject) {
+    const now = Date.now();
+    const prevAttempt = lastInjectAttemptByTab.get(tabId) || 0;
+    if (now - prevAttempt >= INJECT_RETRY_COOLDOWN_MS) {
+      lastInjectAttemptByTab.set(tabId, now);
+      injectContentScriptIntoTab(tabId, tabUrl).catch(() => {});
+    }
+  }
+
+  return false;
 }
 
-async function notifyPreviousTabDeactivate(tabId, tabUrl) {
+function notifyTabDeactivate(tabId, tabUrl) {
   if (!tabId || isRestrictedUrl(tabUrl)) return;
-  try {
-    await chrome.tabs.sendMessage(tabId, { type: 'AIR_MOUSE_DEACTIVATE' });
-  } catch {
-    // Fail quietly
+  const port = contentPortsByTab.get(tabId);
+  if (port) {
+    try {
+      port.postMessage({ type: 'AIR_MOUSE_DEACTIVATE' });
+      return;
+    } catch {
+      contentPortsByTab.delete(tabId);
+    }
   }
+  chrome.tabs.sendMessage(tabId, { type: 'AIR_MOUSE_DEACTIVATE' }).catch(() => {});
 }
 
 async function openSetupPage() {
@@ -406,66 +372,78 @@ async function openSetupPage() {
   const existing = await chrome.tabs.query({ url: setupUrl });
   if (existing.length > 0 && existing[0].id) {
     await chrome.tabs.update(existing[0].id, { active: true });
-    if (existing[0].windowId) {
-      await chrome.windows.update(existing[0].windowId, { focused: true });
-    }
     return;
   }
   await chrome.tabs.create({ url: setupUrl });
 }
 
-// --- Start / Stop / Fallback Host Switch ---
+function setupContextMenus() {
+  try {
+    chrome.contextMenus.removeAll(() => {
+      chrome.contextMenus.create(
+        {
+          id: SIDE_PANEL_MENU_ID,
+          title: 'Open Air Mouse Side Panel',
+          contexts: ['action'],
+        },
+        () => {
+          void chrome.runtime.lastError;
+        }
+      );
+    });
+  } catch {
+    // Ignore if contextMenus unavailable
+  }
+}
 
-async function startAirMouse(forcedHostMode = null, reason = 'user-start') {
+// --- Start / Stop / Toggle ---
+
+async function startAirMouse(reason = 'user-start') {
   const { transitionLock = false } = await chrome.storage.session.get('transitionLock');
   if (transitionLock) return { ok: false, reason: 'busy' };
 
   await chrome.storage.session.set({ transitionLock: true });
   try {
     const settings = await getSettings();
-    const hostMode =
-      forcedHostMode || (settings.trackerHostMode === 'window' ? 'window' : 'offscreen');
-
     const activeTab = await refreshActiveTab();
     const restricted = isRestrictedUrl(activeTab?.url);
 
     await chrome.storage.local.set({
       enabled: true,
       status: 'starting',
-      activeHostMode: hostMode,
+      activeHostMode: 'offscreen',
       activeTabRestricted: restricted,
       lastError: null,
       lastErrorCode: null,
     });
     await setBadge(true, { restricted });
 
-    if (hostMode === 'window') {
-      await closeOffscreenDocument();
-      await ensureTrackerWindow();
-    } else {
-      await closeTrackerWindow();
-      await ensureOffscreenDocument();
-    }
+    await ensureOffscreenDocument();
 
+    const activeAnn = Boolean(activeTab?.id && annotationActiveByTab.get(activeTab.id));
     if (trackerPort) {
       sendToTracker({
         type: 'OFFSCREEN_START',
         settings,
-        previewEnabled: popupPorts.size > 0,
+        previewEnabled: hasAnyPreviewConsumer(),
+        numHands: activeAnn ? 2 : 1,
         reason,
       });
     }
 
     if (activeTab?.id && !restricted) {
-      await sendToTabSafe(
+      const sent = postToContentTab(
         activeTab.id,
         activeTab.url,
         { type: 'AIR_MOUSE_SETTINGS', settings },
         true
       );
+      if (sent) {
+        postToContentTab(activeTab.id, activeTab.url, { type: 'AIR_MOUSE_ACTIVE', enabled: true });
+      }
     }
 
-    return { ok: true, hostMode };
+    return { ok: true, hostMode: 'offscreen' };
   } catch (err) {
     const message = err?.message || 'Could not start Air Mouse tracker.';
     await chrome.storage.local.set({
@@ -476,7 +454,6 @@ async function startAirMouse(forcedHostMode = null, reason = 'user-start') {
     });
     await setBadge(false, { error: true });
     await closeOffscreenDocument();
-    await closeTrackerWindow();
     return { ok: false, error: message };
   } finally {
     await chrome.storage.session.set({ transitionLock: false });
@@ -496,30 +473,24 @@ async function stopAirMouse() {
     });
     await setBadge(false);
     await closeOffscreenDocument();
-    await closeTrackerWindow();
     trackerPort = null;
     latestDiagnostics = null;
+    latestContentLatency = null;
     swRxPerSec = 0;
     swSendOkPerSec = 0;
     swSendFailPerSec = 0;
 
-    const activeTab = await refreshActiveTab();
-    if (activeTab?.id) {
-      await notifyPreviousTabDeactivate(activeTab.id, activeTab.url);
+    for (const [tabId, port] of contentPortsByTab.entries()) {
+      try {
+        port.postMessage({ type: 'AIR_MOUSE_DEACTIVATE' });
+      } catch {
+        contentPortsByTab.delete(tabId);
+      }
     }
     return { ok: true };
   } finally {
     await chrome.storage.session.set({ transitionLock: false });
   }
-}
-
-async function switchToPopupWindowFallback(reason) {
-  console.warn(
-    `[Air Mouse SW] Offscreen throttled (${reason}) — switching to 320x240 popup window host`
-  );
-  await closeOffscreenDocument();
-  trackerPort = null;
-  await startAirMouse('window', `fallback-${reason}`);
 }
 
 async function toggleAirMouse() {
@@ -533,6 +504,8 @@ async function toggleAirMouse() {
 // --- Extension Lifecycle ---
 
 chrome.runtime.onInstalled.addListener(async ({ reason }) => {
+  setupContextMenus();
+
   const existing = await chrome.storage.sync.get('settings');
   await chrome.storage.sync.set({
     settings: { ...DEFAULT_CONFIG, ...(existing.settings || {}) },
@@ -546,7 +519,6 @@ chrome.runtime.onInstalled.addListener(async ({ reason }) => {
   });
   await setBadge(false);
 
-  // Inject into already-open http/https tabs so users don't need to reload pages
   await injectIntoOpenTabs();
 
   if (reason === 'install') {
@@ -555,32 +527,52 @@ chrome.runtime.onInstalled.addListener(async ({ reason }) => {
 });
 
 chrome.runtime.onStartup.addListener(async () => {
+  setupContextMenus();
   await chrome.storage.local.set({
     enabled: false,
     status: 'idle',
+    activeHostMode: 'offscreen',
     activeTabRestricted: false,
     lastError: null,
   });
-  await chrome.storage.session.set({ transitionLock: false, trackerWindowId: null });
+  await chrome.storage.session.set({ transitionLock: false });
   await setBadge(false);
+});
+
+chrome.contextMenus.onClicked.addListener(async (info, tab) => {
+  if (info.menuItemId === SIDE_PANEL_MENU_ID && tab?.windowId) {
+    try {
+      await chrome.sidePanel.open({ windowId: tab.windowId });
+    } catch (err) {
+      console.warn('[Air Mouse SW] Could not open side panel:', err);
+    }
+  }
 });
 
 chrome.commands.onCommand.addListener(async (command) => {
   if (command === 'toggle-air-mouse') {
     await toggleAirMouse();
+    return;
+  }
+  if (command === 'open-side-panel') {
+    try {
+      const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+      if (tab?.windowId) {
+        await chrome.sidePanel.open({ windowId: tab.windowId });
+      }
+    } catch (err) {
+      console.warn('[Air Mouse SW] Side panel shortcut failed:', err);
+    }
   }
 });
 
-// --- Tab & Window Focus Tracking ---
+// --- Tab & Window Focus Tracking (Strictly Read-Only — Never Steals Focus) ---
 
-chrome.tabs.onActivated.addListener(async ({ tabId, windowId }) => {
-  const trackerWinId = await getTrackerWindowId();
-  if (windowId === trackerWinId) return;
-
+chrome.tabs.onActivated.addListener(async ({ tabId }) => {
   const prevTabId = cachedActiveTabId;
   const prevTabUrl = cachedActiveTabUrl;
   if (prevTabId && prevTabId !== tabId) {
-    await notifyPreviousTabDeactivate(prevTabId, prevTabUrl);
+    notifyTabDeactivate(prevTabId, prevTabUrl);
   }
 
   try {
@@ -591,14 +583,21 @@ chrome.tabs.onActivated.addListener(async ({ tabId, windowId }) => {
     await updateRestrictedIndicator(cachedActiveTabUrl);
 
     const { enabled } = await getRuntimeState();
-    if (enabled && !isRestrictedUrl(cachedActiveTabUrl)) {
-      const settings = await getSettings();
-      await sendToTabSafe(
-        cachedActiveTabId,
-        cachedActiveTabUrl,
-        { type: 'AIR_MOUSE_SETTINGS', settings },
-        true
-      );
+    if (enabled) {
+      syncTrackerNumHands();
+      if (!isRestrictedUrl(cachedActiveTabUrl)) {
+        const settings = await getSettings();
+        postToContentTab(
+          cachedActiveTabId,
+          cachedActiveTabUrl,
+          { type: 'AIR_MOUSE_SETTINGS', settings },
+          true
+        );
+        postToContentTab(cachedActiveTabId, cachedActiveTabUrl, {
+          type: 'AIR_MOUSE_ACTIVE',
+          enabled: true,
+        });
+      }
     }
   } catch {
     cachedActiveTabId = null;
@@ -613,6 +612,7 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
   }
   if (changeInfo.status === 'loading') {
     lastInjectAttemptByTab.delete(tabId);
+    annotationActiveByTab.delete(tabId);
   }
   if (changeInfo.status === 'complete' && tabId === cachedActiveTabId) {
     cachedActiveTabUrl = tab.url || cachedActiveTabUrl;
@@ -620,45 +620,39 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
     const { enabled } = await getRuntimeState();
     if (enabled && !isRestrictedUrl(cachedActiveTabUrl)) {
       const settings = await getSettings();
-      await sendToTabSafe(tabId, cachedActiveTabUrl, { type: 'AIR_MOUSE_SETTINGS', settings }, true);
+      postToContentTab(tabId, cachedActiveTabUrl, { type: 'AIR_MOUSE_SETTINGS', settings }, true);
+      postToContentTab(tabId, cachedActiveTabUrl, { type: 'AIR_MOUSE_ACTIVE', enabled: true });
     }
   }
 });
 
 chrome.tabs.onRemoved.addListener((tabId) => {
   lastInjectAttemptByTab.delete(tabId);
+  contentPortsByTab.delete(tabId);
+  annotationActiveByTab.delete(tabId);
   if (tabId === cachedActiveTabId) {
     cachedActiveTabId = null;
     cachedActiveTabUrl = null;
+    syncTrackerNumHands();
   }
 });
 
 chrome.windows.onFocusChanged.addListener(async (windowId) => {
   if (windowId === chrome.windows.WINDOW_ID_NONE) return;
-  const trackerWinId = await getTrackerWindowId();
-  if (windowId === trackerWinId) return;
 
   const prevTabId = cachedActiveTabId;
   const prevTabUrl = cachedActiveTabUrl;
   const activeTab = await refreshActiveTab();
   if (prevTabId && prevTabId !== activeTab?.id) {
-    await notifyPreviousTabDeactivate(prevTabId, prevTabUrl);
+    notifyTabDeactivate(prevTabId, prevTabUrl);
   }
   const { enabled } = await getRuntimeState();
-  if (enabled && activeTab?.id && !isRestrictedUrl(activeTab.url)) {
-    const settings = await getSettings();
-    await sendToTabSafe(activeTab.id, activeTab.url, { type: 'AIR_MOUSE_SETTINGS', settings }, true);
-  }
-});
-
-chrome.windows.onRemoved.addListener(async (windowId) => {
-  const { trackerWindowId = null } = await chrome.storage.session.get('trackerWindowId');
-  if (trackerWindowId && windowId === trackerWindowId) {
-    await chrome.storage.session.set({ trackerWindowId: null });
-    const { enabled } = await getRuntimeState();
-    if (enabled) {
-      console.info('[Air Mouse SW] Tracker popup window closed by user — stopping Air Mouse');
-      await stopAirMouse();
+  if (enabled) {
+    syncTrackerNumHands();
+    if (activeTab?.id && !isRestrictedUrl(activeTab.url)) {
+      const settings = await getSettings();
+      postToContentTab(activeTab.id, activeTab.url, { type: 'AIR_MOUSE_SETTINGS', settings }, true);
+      postToContentTab(activeTab.id, activeTab.url, { type: 'AIR_MOUSE_ACTIVE', enabled: true });
     }
   }
 });
@@ -667,153 +661,146 @@ chrome.windows.onRemoved.addListener(async (windowId) => {
 
 chrome.storage.onChanged.addListener(async (changes, areaName) => {
   if (areaName !== 'sync' || !changes.settings) return;
-  const prev = { ...DEFAULT_CONFIG, ...(changes.settings.oldValue || {}) };
   const settings = { ...DEFAULT_CONFIG, ...(changes.settings.newValue || {}) };
   cachedShowDiagnostics = Boolean(settings.showDiagnostics);
 
   sendToTracker({ type: 'OFFSCREEN_SETTINGS', settings });
 
-  if (cachedActiveTabId && !isRestrictedUrl(cachedActiveTabUrl)) {
-    await sendToTabSafe(cachedActiveTabId, cachedActiveTabUrl, {
-      type: 'AIR_MOUSE_SETTINGS',
-      settings,
-    });
-  }
-
-  if (prev.trackerHostMode !== settings.trackerHostMode) {
-    const { enabled } = await getRuntimeState();
-    if (enabled) {
-      await stopAirMouse();
-      await startAirMouse(
-        settings.trackerHostMode === 'window' ? 'window' : 'offscreen',
-        'host-mode-setting-changed'
-      );
+  for (const [tabId, port] of contentPortsByTab.entries()) {
+    try {
+      port.postMessage({ type: 'AIR_MOUSE_SETTINGS', settings });
+    } catch {
+      contentPortsByTab.delete(tabId);
     }
   }
 });
 
-// --- Persistent Ports: Tracker ('air-mouse-tracker') & Popup ('popup-preview') ---
+// --- Persistent Ports: Tracker, Content Scripts, Toolbar Popup, Side Panel ---
 
 chrome.runtime.onConnect.addListener(async (port) => {
+  // 1. Offscreen Tracker Port
   if (port.name === 'air-mouse-tracker') {
     trackerPort = port;
 
-    port.onMessage.addListener(async (message) => {
+    port.onMessage.addListener((message) => {
       if (!message) return;
 
-      switch (message.type) {
-        case 'TRACKER_HELLO': {
-          const state = await getRuntimeState();
-          const settings = await getSettings();
-          await chrome.storage.local.set({ activeHostMode: message.hostMode || 'offscreen' });
-          if (state.enabled && !message.running) {
-            sendToTracker({
-              type: 'OFFSCREEN_START',
-              settings,
-              previewEnabled: popupPorts.size > 0,
-              reason: 'port-hello-start',
-            });
-          } else if (state.enabled && message.running) {
-            sendToTracker({ type: 'OFFSCREEN_SETTINGS', settings });
-            sendToTracker({ type: 'OFFSCREEN_SET_PREVIEW', enabled: popupPorts.size > 0 });
-          }
-          break;
+      // Hot path: compact frame relay (synchronous — zero await!)
+      if (message.t === 'F') {
+        swRxWindow += 1;
+        const swNow = Date.now();
+        if (typeof message.ts === 'number') {
+          const hop = Math.max(0, swNow - message.ts);
+          emaSwHopMs = emaSwHopMs === 0 ? hop : emaSwHopMs * 0.8 + hop * 0.2;
         }
-        case 'HEARTBEAT': {
-          try {
-            port.postMessage({ type: 'HEARTBEAT_ACK', ts: Date.now() });
-          } catch {
-            // Ignore
-          }
-          break;
+
+        // Pause relaying to webpage ONLY while the toolbar popup is open
+        // (Side Panel stays open alongside the page so users can tune settings live!)
+        if (toolbarPopupPorts.size > 0) {
+          flushSwCountersIfDue(false);
+          return;
         }
-        case 'AIR_MOUSE_FRAME': {
-          swRxWindow += 1;
-          // While the toolbar popup is open, pause relaying frames to the webpage so
-          // page events can never steal focus or fight with the user's real mouse.
-          if (popupPorts.size > 0) {
-            flushSwCountersIfDue(false);
+
+        if (
+          !cachedActiveTabId ||
+          (isRestrictedUrl(cachedActiveTabUrl) && swNow - lastActiveTabCheckMs >= 1000)
+        ) {
+          refreshActiveTab().catch(() => {});
+        }
+
+        if (cachedActiveTabId && !isRestrictedUrl(cachedActiveTabUrl)) {
+          message.sw = swNow;
+          const ok = postToContentTab(cachedActiveTabId, cachedActiveTabUrl, message, true);
+          if (ok) {
+            swSendOkWindow += 1;
+          } else {
+            swSendFailWindow += 1;
+          }
+        }
+        flushSwCountersIfDue(false);
+        return;
+      }
+
+      // Control / telemetry messages
+      (async () => {
+        switch (message.type) {
+          case 'TRACKER_HELLO': {
+            const state = await getRuntimeState();
+            const settings = await getSettings();
+            const activeAnn = Boolean(cachedActiveTabId && annotationActiveByTab.get(cachedActiveTabId));
+            await chrome.storage.local.set({ activeHostMode: 'offscreen' });
+            if (state.enabled && !message.running) {
+              sendToTracker({
+                type: 'OFFSCREEN_START',
+                settings,
+                previewEnabled: hasAnyPreviewConsumer(),
+                numHands: activeAnn ? 2 : 1,
+                reason: 'port-hello-start',
+              });
+            } else if (state.enabled && message.running) {
+              sendToTracker({ type: 'OFFSCREEN_SETTINGS', settings });
+              sendToTracker({ type: 'OFFSCREEN_SET_PREVIEW', enabled: hasAnyPreviewConsumer() });
+              sendToTracker({ type: 'OFFSCREEN_SET_NUM_HANDS', numHands: activeAnn ? 2 : 1 });
+            }
             break;
           }
-
-          const now = Date.now();
-          // Re-resolve active tab (read-only) if missing, or every 1s on a restricted tab
-          if (
-            !cachedActiveTabId ||
-            (isRestrictedUrl(cachedActiveTabUrl) && now - lastActiveTabCheckMs >= 1000)
-          ) {
-            await refreshActiveTab();
-          }
-
-          if (cachedActiveTabId && !isRestrictedUrl(cachedActiveTabUrl)) {
-            const ok = await sendToTabSafe(cachedActiveTabId, cachedActiveTabUrl, message, true);
-            if (ok) {
-              swSendOkWindow += 1;
-            } else {
-              swSendFailWindow += 1;
+          case 'HEARTBEAT': {
+            try {
+              port.postMessage({ type: 'HEARTBEAT_ACK', ts: Date.now() });
+            } catch {
+              // Ignore
             }
+            break;
           }
-          flushSwCountersIfDue(false);
-          break;
-        }
-        case 'OFFSCREEN_PREVIEW_FRAME': {
-          broadcastToPopups(message);
-          break;
-        }
-        case 'TRACKER_DIAGNOSTICS': {
-          latestDiagnostics = {
-            ...(message.diagnostics || {}),
-            ...getSwStats(),
-          };
-          broadcastToPopups({
-            type: 'TRACKER_DIAGNOSTICS',
-            diagnostics: latestDiagnostics,
-          });
-          break;
-        }
-        case 'TRACKER_THROTTLED': {
-          // Never create a fallback popup window while the toolbar popup is open (would steal focus)
-          if (popupPorts.size > 0) break;
-          const state = await getRuntimeState();
-          if (state.enabled && state.activeHostMode === 'offscreen') {
-            await switchToPopupWindowFallback(message.reason || 'stalled');
+          case 'OFFSCREEN_PREVIEW_FRAME': {
+            broadcastToUiPorts(message);
+            break;
           }
-          break;
-        }
-        case 'OFFSCREEN_STATUS': {
-          const activeTab = await refreshActiveTab();
-          const restricted = isRestrictedUrl(activeTab?.url);
-          const update = {
-            status: message.state,
-            activeHostMode: message.hostMode || 'offscreen',
-            activeTabRestricted: restricted,
-          };
-          if (message.state === 'running') {
-            update.cameraGranted = true;
-            update.lastError = null;
-            update.lastErrorCode = null;
-            await setBadge(true, { restricted });
+          case 'TRACKER_DIAGNOSTICS': {
+            latestDiagnostics = {
+              ...(message.diagnostics || {}),
+              ...getSwStats(),
+            };
+            broadcastToUiPorts({
+              type: 'TRACKER_DIAGNOSTICS',
+              diagnostics: latestDiagnostics,
+            });
+            break;
           }
-          await chrome.storage.local.set(update);
-          break;
+          case 'OFFSCREEN_STATUS': {
+            const activeTab = await refreshActiveTab();
+            const restricted = isRestrictedUrl(activeTab?.url);
+            const update = {
+              status: message.state,
+              activeHostMode: 'offscreen',
+              activeTabRestricted: restricted,
+            };
+            if (message.state === 'running') {
+              update.cameraGranted = true;
+              update.lastError = null;
+              update.lastErrorCode = null;
+              await setBadge(true, { restricted });
+            }
+            await chrome.storage.local.set(update);
+            break;
+          }
+          case 'OFFSCREEN_ERROR': {
+            const isDenied = message.code === 'CAMERA_DENIED';
+            await chrome.storage.local.set({
+              enabled: false,
+              status: 'error',
+              lastError: message.message || 'Camera tracking failed.',
+              lastErrorCode: message.code || 'UNKNOWN_ERROR',
+              ...(isDenied ? { cameraGranted: false } : {}),
+            });
+            await setBadge(false, { error: true });
+            await closeOffscreenDocument();
+            break;
+          }
+          default:
+            break;
         }
-        case 'OFFSCREEN_ERROR': {
-          const isDenied = message.code === 'CAMERA_DENIED';
-          await chrome.storage.local.set({
-            enabled: false,
-            status: 'error',
-            lastError: message.message || 'Camera tracking failed.',
-            lastErrorCode: message.code || 'UNKNOWN_ERROR',
-            ...(isDenied ? { cameraGranted: false } : {}),
-          });
-          await setBadge(false, { error: true });
-          await closeOffscreenDocument();
-          await closeTrackerWindow();
-          break;
-        }
-        default:
-          break;
-      }
+      })();
     });
 
     port.onDisconnect.addListener(() => {
@@ -824,14 +811,89 @@ chrome.runtime.onConnect.addListener(async (port) => {
     return;
   }
 
-  if (port.name === 'popup-preview') {
-    popupPorts.add(port);
-    // Lightweight toggle: start preview frames without restarting the tracker
+  // 2. Content Script Port (persistent per tab — eliminates per-frame chrome.tabs.sendMessage)
+  if (port.name === 'air-mouse-content') {
+    const tabId = port.sender?.tab?.id;
+    if (!tabId) return;
+
+    contentPortsByTab.set(tabId, port);
+
+    // Send initial settings & active state over the port
+    const [settings, state] = await Promise.all([getSettings(), getRuntimeState()]);
+    try {
+      port.postMessage({ type: 'AIR_MOUSE_SETTINGS', settings });
+      if (state.enabled && tabId === cachedActiveTabId) {
+        port.postMessage({ type: 'AIR_MOUSE_ACTIVE', enabled: true });
+      }
+    } catch {
+      contentPortsByTab.delete(tabId);
+      return;
+    }
+
+    port.onMessage.addListener((msg) => {
+      if (!msg) return;
+      switch (msg.type) {
+        case 'ANNOTATION_MODE': {
+          annotationActiveByTab.set(tabId, Boolean(msg.active));
+          if (tabId === cachedActiveTabId) {
+            syncTrackerNumHands();
+          }
+          break;
+        }
+        case 'CONTENT_LATENCY': {
+          if (tabId === cachedActiveTabId && msg.latency) {
+            latestContentLatency = msg.latency;
+          }
+          break;
+        }
+        case 'SET_ENABLED': {
+          (msg.enabled ? startAirMouse('in-page-chip') : stopAirMouse()).catch(() => {});
+          break;
+        }
+        case 'SET_DIAGNOSTICS': {
+          (async () => {
+            const cur = await getSettings();
+            const next = { ...cur, showDiagnostics: Boolean(msg.enabled) };
+            await chrome.storage.sync.set({ settings: next });
+          })();
+          break;
+        }
+        case 'OPEN_LINK_NEW_TAB': {
+          if (typeof msg.url === 'string' && /^https?:\/\//i.test(msg.url)) {
+            chrome.tabs.create({ url: msg.url, active: false }).catch(() => {});
+          }
+          break;
+        }
+        default:
+          break;
+      }
+    });
+
+    port.onDisconnect.addListener(() => {
+      if (contentPortsByTab.get(tabId) === port) {
+        contentPortsByTab.delete(tabId);
+      }
+      if (annotationActiveByTab.get(tabId)) {
+        annotationActiveByTab.delete(tabId);
+        if (tabId === cachedActiveTabId) {
+          syncTrackerNumHands();
+        }
+      }
+    });
+    return;
+  }
+
+  // 3. Toolbar Popup & Side Panel Preview Ports
+  if (port.name === 'popup-preview' || port.name === 'sidepanel-preview') {
+    const isToolbarPopup = port.name === 'popup-preview';
+    const targetSet = isToolbarPopup ? toolbarPopupPorts : sidepanelPorts;
+    targetSet.add(port);
+
     sendToTracker({ type: 'OFFSCREEN_SET_PREVIEW', enabled: true });
 
-    // Hide virtual cursor on the page cleanly while user interacts with the popup
-    if (cachedActiveTabId && !isRestrictedUrl(cachedActiveTabUrl)) {
-      notifyPreviousTabDeactivate(cachedActiveTabId, cachedActiveTabUrl);
+    // Hide virtual cursor on the page cleanly ONLY while toolbar popup is open
+    if (isToolbarPopup && cachedActiveTabId && !isRestrictedUrl(cachedActiveTabUrl)) {
+      notifyTabDeactivate(cachedActiveTabId, cachedActiveTabUrl);
     }
 
     if (latestDiagnostics) {
@@ -846,15 +908,15 @@ chrome.runtime.onConnect.addListener(async (port) => {
     }
 
     port.onDisconnect.addListener(() => {
-      popupPorts.delete(port);
-      if (popupPorts.size === 0) {
+      targetSet.delete(port);
+      if (!hasAnyPreviewConsumer()) {
         sendToTracker({ type: 'OFFSCREEN_SET_PREVIEW', enabled: false });
       }
     });
   }
 });
 
-// --- One-shot Message Router (Popup / Setup / Content Script) ---
+// --- One-shot Message Router (Popup / Side Panel / Setup) ---
 
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   if (!message || message.target === 'offscreen') return false;
@@ -862,7 +924,6 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   (async () => {
     switch (message.type) {
       case 'GET_STATE': {
-        // Strictly fast & read-only — never mutates tabs/windows/badge when popup opens!
         const state = await getRuntimeState();
         const settings = await getSettings();
         sendResponse({
@@ -911,11 +972,6 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         } else {
           sendResponse({ ok: false });
         }
-        break;
-      }
-      case 'CONTENT_READY': {
-        const settings = await getSettings();
-        sendResponse({ settings });
         break;
       }
       default:

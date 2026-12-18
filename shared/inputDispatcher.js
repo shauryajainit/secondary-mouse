@@ -89,12 +89,14 @@ export function describeTargetSafe(el) {
  * safely (cross-origin iframes fall back gracefully without throwing).
  */
 export function resolveElementAtPoint(x, y, shadowRoot = null) {
-  // Check custom UI inside our Shadow DOM first (e.g. custom context menu items)
+  // Check custom UI inside our Shadow DOM first (context menu, control chip, annotation toolbar)
   if (shadowRoot && typeof shadowRoot.elementFromPoint === 'function') {
     const shadowHit = shadowRoot.elementFromPoint(x, y);
-    if (shadowHit && shadowHit.dataset?.airMenuInteractive === 'true') {
+    const interactive = shadowHit?.closest?.('[data-air-menu-interactive="true"]') ||
+      (shadowHit?.dataset?.airMenuInteractive === 'true' ? shadowHit : null);
+    if (interactive) {
       return {
-        target: shadowHit,
+        target: interactive,
         clientX: x,
         clientY: y,
         view: window,
@@ -327,12 +329,12 @@ export class SyntheticInputDispatcher {
     this._dispatch(target, new PointerEvent('pointerdown', downInit));
     this._dispatch(target, new MouseEvent('mousedown', downInit));
 
-    // Only focus editable controls AND only when this document already has focus
+    // Only focus editable controls AND only when this document is visible and already has focus
     // (calling element.focus() when unfocused steals focus and closes Chrome's extension popup!).
     const docFocused =
       typeof document === 'undefined' || typeof document.hasFocus !== 'function'
         ? true
-        : document.hasFocus();
+        : !document.hidden && document.visibilityState === 'visible' && document.hasFocus();
     if (docFocused && needsFocusOnClick(target) && typeof target.focus === 'function') {
       try {
         target.focus({ preventScroll: true });

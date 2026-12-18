@@ -28,6 +28,22 @@ body {
   gap: 10px;
 }
 
+body[data-surface="sidepanel"] {
+  width: 100%;
+  max-height: none;
+  min-height: 100vh;
+}
+
+.header__right {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+
+body[data-surface="sidepanel"] #open-sidepanel-btn {
+  display: none;
+}
+
 .header {
   display: flex;
   align-items: center;
@@ -429,9 +445,20 @@ h1 {
   height: 20px;
   border-radius: 50%;
   border: 2px solid rgba(255, 255, 255, 0.25);
-  background: var(--c);
+  background: #ef4444;
   cursor: pointer;
   padding: 0;
+}
+
+.swatch--crimson { background: #ef4444; }
+.swatch--sky { background: #38bdf8; }
+.swatch--amber { background: #f59e0b; }
+.swatch--emerald { background: #22c55e; }
+.swatch--violet { background: #a855f7; }
+.swatch--ink { background: #0f172a; }
+
+.diag-grid__full {
+  grid-column: 1 / -1;
 }
 
 .swatch.is-selected {
