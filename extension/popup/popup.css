@@ -79,9 +79,26 @@ h1 {
   font-weight: 700;
 }
 
-.shortcut-hint {
+.shortcut-hint,
+.shortcut-hint-btn {
   font-size: 11px;
   color: var(--muted);
+}
+
+.shortcut-hint-btn {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  padding: 0;
+  cursor: pointer;
+  text-align: left;
+  font-family: inherit;
+  text-decoration: underline dotted rgba(148, 163, 184, 0.45);
+  text-underline-offset: 2px;
+}
+
+.shortcut-hint-btn:hover {
+  color: var(--accent);
 }
 
 .power-switch {

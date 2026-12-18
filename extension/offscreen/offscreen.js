@@ -24,6 +24,7 @@ import {
 import {
   OneEuroFilter,
   applyVelocityPrediction,
+  clampActiveRegionMargin,
   mapCameraPointToNorm,
 } from '../shared/cursor.js';
 import { DEFAULT_CONFIG } from '../shared/config.js';
@@ -339,8 +340,13 @@ function sendPreviewSnapshot(pointerHand, toolHand, fps, pointerGesture, toolGes
   previewCtx.drawImage(videoEl, 0, 0, w, h);
 
   if (config.showDebugOverlay !== false) {
-    const margin = Math.min(0.42, Math.max(0, config.activeRegionMargin ?? 0.15));
-    previewCtx.strokeStyle = 'rgba(56, 189, 248, 0.8)';
+    const margin = clampActiveRegionMargin(config.activeRegionMargin);
+    // Outer 100% sensing perimeter
+    previewCtx.strokeStyle = 'rgba(34, 197, 94, 0.5)';
+    previewCtx.lineWidth = 1.5;
+    previewCtx.strokeRect(1, 1, w - 2, h - 2);
+    // Inner active cursor region (max 75%)
+    previewCtx.strokeStyle = 'rgba(56, 189, 248, 0.85)';
     previewCtx.lineWidth = 1.5;
     previewCtx.setLineDash([5, 4]);
     previewCtx.strokeRect(margin * w, margin * h, (1 - 2 * margin) * w, (1 - 2 * margin) * h);

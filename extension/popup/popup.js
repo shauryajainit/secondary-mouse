@@ -9,11 +9,13 @@
  */
 
 import { DEFAULT_CONFIG } from '../shared/config.js';
+import { clampActiveRegionMargin } from '../shared/cursor.js';
 
 const IS_SIDEPANEL = document.body?.dataset?.surface === 'sidepanel';
 
 const powerToggle = document.getElementById('power-toggle');
 const openSidepanelBtn = document.getElementById('open-sidepanel-btn');
+const shortcutHintBtn = document.getElementById('shortcut-hint-btn');
 const camBar = document.getElementById('camera-active-bar');
 const restrictedBanner = document.getElementById('restricted-banner');
 const permBanner = document.getElementById('permission-banner');
@@ -254,19 +256,82 @@ async function openSetup() {
 openSetupBtn.addEventListener('click', openSetup);
 setupLinkBtn.addEventListener('click', openSetup);
 
+let cachedWindowId = null;
+(async () => {
+  try {
+    const win = await chrome.windows.getCurrent();
+    if (win?.id) cachedWindowId = win.id;
+  } catch {
+    // Ignore
+  }
+})();
+
 if (openSidepanelBtn) {
-  openSidepanelBtn.addEventListener('click', async () => {
-    try {
-      const win = await chrome.windows.getCurrent();
-      if (win?.id && chrome.sidePanel?.open) {
-        await chrome.sidePanel.open({ windowId: win.id });
-        if (!IS_SIDEPANEL) window.close();
-      }
-    } catch (err) {
-      console.warn('[Air Mouse Popup] Failed to open side panel:', err);
+  openSidepanelBtn.addEventListener('click', () => {
+    if (!chrome.sidePanel?.open) return;
+    // Call chrome.sidePanel.open synchronously (no await before it) to preserve user gesture!
+    if (cachedWindowId) {
+      const openPromise = chrome.sidePanel.open({ windowId: cachedWindowId });
+      (async () => {
+        try {
+          await openPromise;
+          if (!IS_SIDEPANEL) window.close();
+        } catch (err) {
+          console.warn('[Air Mouse Popup] Failed to open side panel:', err);
+        }
+      })();
+    } else {
+      (async () => {
+        try {
+          const win = await chrome.windows.getCurrent();
+          if (win?.id) await chrome.sidePanel.open({ windowId: win.id });
+          if (!IS_SIDEPANEL) window.close();
+        } catch (err) {
+          console.warn('[Air Mouse Popup] Failed to open side panel:', err);
+        }
+      })();
     }
   });
 }
+
+if (shortcutHintBtn) {
+  shortcutHintBtn.addEventListener('click', async () => {
+    await chrome.runtime.sendMessage({ type: 'OPEN_SHORTCUTS' });
+    if (!IS_SIDEPANEL) window.close();
+  });
+
+  if (chrome.commands?.getAll) {
+    (async () => {
+      try {
+        const cmds = await chrome.commands.getAll();
+        const toggleCmd = cmds.find((c) => c.name === 'toggle-air-mouse');
+        const panelCmd = cmds.find((c) => c.name === 'open-side-panel');
+        const tKey = toggleCmd?.shortcut || 'Alt+Shift+A (page)';
+        const pKey = panelCmd?.shortcut || 'unbound (click to set)';
+        shortcutHintBtn.textContent = IS_SIDEPANEL
+          ? `Toggle: ${tKey} · Edit shortcuts`
+          : `Toggle: ${tKey} · Panel: ${pKey}`;
+      } catch {
+        // Ignore
+      }
+    })();
+  }
+}
+
+window.addEventListener('keydown', (e) => {
+  if (
+    e.isTrusted &&
+    e.altKey &&
+    e.shiftKey &&
+    !e.ctrlKey &&
+    !e.metaKey &&
+    (e.code === 'KeyA' || e.key.toLowerCase() === 'a') &&
+    !e.repeat
+  ) {
+    e.preventDefault();
+    chrome.runtime.sendMessage({ type: 'TOGGLE_ENABLED', reason: 'shortcut' }).catch(() => {});
+  }
+});
 
 powerToggle.addEventListener('change', async () => {
   const wantEnabled = powerToggle.checked;
@@ -294,6 +359,7 @@ async function loadLocalStateFast() {
     chrome.storage.sync.get('settings'),
   ]);
   settings = { ...DEFAULT_CONFIG, ...(syncData.settings || {}) };
+  settings.activeRegionMargin = clampActiveRegionMargin(settings.activeRegionMargin);
   renderSettingsUI();
   renderRuntimeUI({
     enabled: Boolean(localData.enabled),
@@ -321,6 +387,7 @@ chrome.storage.onChanged.addListener(async (changes, areaName) => {
     renderRuntimeUI(localData);
   } else if (areaName === 'sync' && changes.settings?.newValue) {
     settings = { ...DEFAULT_CONFIG, ...changes.settings.newValue };
+    settings.activeRegionMargin = clampActiveRegionMargin(settings.activeRegionMargin);
     renderSettingsUI();
   }
 });

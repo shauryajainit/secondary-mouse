@@ -15,6 +15,7 @@
  */
 
 import { DEFAULT_CONFIG } from '../shared/config.js';
+import { clampActiveRegionMargin } from '../shared/cursor.js';
 
 const OFFSCREEN_URL = 'offscreen/offscreen.html';
 const SETUP_URL = 'setup/setup.html';
@@ -102,6 +103,7 @@ function getSwStats() {
 async function getSettings() {
   const stored = await chrome.storage.sync.get('settings');
   const merged = { ...DEFAULT_CONFIG, ...(stored.settings || {}) };
+  merged.activeRegionMargin = clampActiveRegionMargin(merged.activeRegionMargin);
   cachedShowDiagnostics = Boolean(merged.showDiagnostics);
   return merged;
 }
@@ -398,11 +400,33 @@ function setupContextMenus() {
 
 // --- Start / Stop / Toggle ---
 
-async function startAirMouse(reason = 'user-start') {
-  const { transitionLock = false } = await chrome.storage.session.get('transitionLock');
-  if (transitionLock) return { ok: false, reason: 'busy' };
+const TRANSITION_LOCK_TTL_MS = 5000;
+let lastToggleTriggerMs = 0;
 
-  await chrome.storage.session.set({ transitionLock: true });
+async function acquireTransitionLock() {
+  const now = Date.now();
+  const { transitionLockUntilMs = 0 } = await chrome.storage.session.get('transitionLockUntilMs');
+  if (transitionLockUntilMs > now) return false;
+  await chrome.storage.session.set({ transitionLockUntilMs: now + TRANSITION_LOCK_TTL_MS });
+  return true;
+}
+
+async function releaseTransitionLock() {
+  await chrome.storage.session.set({ transitionLockUntilMs: 0 });
+}
+
+function sendToastToActiveTab(message, kind = 'info') {
+  if (!cachedActiveTabId || isRestrictedUrl(cachedActiveTabUrl)) return;
+  postToContentTab(cachedActiveTabId, cachedActiveTabUrl, {
+    type: 'AIR_MOUSE_TOAST',
+    message,
+    kind,
+  });
+}
+
+async function startAirMouse(reason = 'user-start') {
+  if (!(await acquireTransitionLock())) return { ok: false, reason: 'busy' };
+
   try {
     const settings = await getSettings();
     const activeTab = await refreshActiveTab();
@@ -443,6 +467,10 @@ async function startAirMouse(reason = 'user-start') {
       }
     }
 
+    if (reason === 'shortcut') {
+      sendToastToActiveTab('Air Mouse ON');
+    }
+
     return { ok: true, hostMode: 'offscreen' };
   } catch (err) {
     const message = err?.message || 'Could not start Air Mouse tracker.';
@@ -456,15 +484,13 @@ async function startAirMouse(reason = 'user-start') {
     await closeOffscreenDocument();
     return { ok: false, error: message };
   } finally {
-    await chrome.storage.session.set({ transitionLock: false });
+    await releaseTransitionLock();
   }
 }
 
-async function stopAirMouse() {
-  const { transitionLock = false } = await chrome.storage.session.get('transitionLock');
-  if (transitionLock) return { ok: false, reason: 'busy' };
+async function stopAirMouse(reason = 'user-stop') {
+  if (!(await acquireTransitionLock())) return { ok: false, reason: 'busy' };
 
-  await chrome.storage.session.set({ transitionLock: true });
   try {
     await chrome.storage.local.set({
       enabled: false,
@@ -483,22 +509,32 @@ async function stopAirMouse() {
     for (const [tabId, port] of contentPortsByTab.entries()) {
       try {
         port.postMessage({ type: 'AIR_MOUSE_DEACTIVATE' });
+        if (reason === 'shortcut' && tabId === cachedActiveTabId) {
+          port.postMessage({ type: 'AIR_MOUSE_TOAST', message: 'Air Mouse OFF', kind: 'info' });
+        }
       } catch {
         contentPortsByTab.delete(tabId);
       }
     }
     return { ok: true };
   } finally {
-    await chrome.storage.session.set({ transitionLock: false });
+    await releaseTransitionLock();
   }
 }
 
-async function toggleAirMouse() {
+async function toggleAirMouse(reason = 'shortcut') {
+  // Deduplicate rapid triggers (e.g. if both chrome.commands and in-page fallback fire)
+  const now = Date.now();
+  if (now - lastToggleTriggerMs < 350) {
+    return { ok: true, deduped: true };
+  }
+  lastToggleTriggerMs = now;
+
   const state = await getRuntimeState();
   if (state.enabled) {
-    return stopAirMouse();
+    return stopAirMouse(reason);
   }
-  return startAirMouse();
+  return startAirMouse(reason);
 }
 
 // --- Extension Lifecycle ---
@@ -517,6 +553,7 @@ chrome.runtime.onInstalled.addListener(async ({ reason }) => {
     activeTabRestricted: false,
     lastError: null,
   });
+  await chrome.storage.session.set({ transitionLockUntilMs: 0 });
   await setBadge(false);
 
   await injectIntoOpenTabs();
@@ -535,33 +572,41 @@ chrome.runtime.onStartup.addListener(async () => {
     activeTabRestricted: false,
     lastError: null,
   });
-  await chrome.storage.session.set({ transitionLock: false });
+  await chrome.storage.session.set({ transitionLockUntilMs: 0 });
   await setBadge(false);
 });
 
-chrome.contextMenus.onClicked.addListener(async (info, tab) => {
+chrome.contextMenus.onClicked.addListener((info, tab) => {
   if (info.menuItemId === SIDE_PANEL_MENU_ID && tab?.windowId) {
-    try {
-      await chrome.sidePanel.open({ windowId: tab.windowId });
-    } catch (err) {
+    // Call sidePanel.open synchronously (no await before it) to preserve user gesture!
+    chrome.sidePanel.open({ windowId: tab.windowId }).catch((err) => {
       console.warn('[Air Mouse SW] Could not open side panel:', err);
-    }
+    });
   }
 });
 
-chrome.commands.onCommand.addListener(async (command) => {
+chrome.commands.onCommand.addListener((command, tab) => {
   if (command === 'toggle-air-mouse') {
-    await toggleAirMouse();
+    toggleAirMouse('shortcut').catch((err) => {
+      console.warn('[Air Mouse SW] Toggle shortcut failed:', err);
+    });
     return;
   }
   if (command === 'open-side-panel') {
-    try {
-      const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-      if (tab?.windowId) {
-        await chrome.sidePanel.open({ windowId: tab.windowId });
-      }
-    } catch (err) {
-      console.warn('[Air Mouse SW] Side panel shortcut failed:', err);
+    // Call sidePanel.open synchronously using the event's `tab` arg (no await before it!)
+    if (tab?.windowId) {
+      chrome.sidePanel.open({ windowId: tab.windowId }).catch((err) => {
+        console.warn('[Air Mouse SW] Side panel shortcut failed:', err);
+      });
+    } else {
+      (async () => {
+        try {
+          const win = await chrome.windows.getLastFocused({ windowTypes: ['normal'] });
+          if (win?.id) await chrome.sidePanel.open({ windowId: win.id });
+        } catch (err) {
+          console.warn('[Air Mouse SW] Side panel fallback open failed:', err);
+        }
+      })();
     }
   }
 });
@@ -662,6 +707,7 @@ chrome.windows.onFocusChanged.addListener(async (windowId) => {
 chrome.storage.onChanged.addListener(async (changes, areaName) => {
   if (areaName !== 'sync' || !changes.settings) return;
   const settings = { ...DEFAULT_CONFIG, ...(changes.settings.newValue || {}) };
+  settings.activeRegionMargin = clampActiveRegionMargin(settings.activeRegionMargin);
   cachedShowDiagnostics = Boolean(settings.showDiagnostics);
 
   sendToTracker({ type: 'OFFSCREEN_SETTINGS', settings });
@@ -847,7 +893,11 @@ chrome.runtime.onConnect.addListener(async (port) => {
           break;
         }
         case 'SET_ENABLED': {
-          (msg.enabled ? startAirMouse('in-page-chip') : stopAirMouse()).catch(() => {});
+          (msg.enabled ? startAirMouse('in-page-chip') : stopAirMouse('in-page-chip')).catch(() => {});
+          break;
+        }
+        case 'TOGGLE_ENABLED': {
+          toggleAirMouse(msg.reason || 'shortcut').catch(() => {});
           break;
         }
         case 'SET_DIAGNOSTICS': {
@@ -947,6 +997,11 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
       }
       case 'OPEN_SETUP': {
         await openSetupPage();
+        sendResponse({ ok: true });
+        break;
+      }
+      case 'OPEN_SHORTCUTS': {
+        await chrome.tabs.create({ url: 'chrome://extensions/shortcuts' });
         sendResponse({ ok: true });
         break;
       }

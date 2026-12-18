@@ -594,15 +594,39 @@ if (!window.__airMouseContentLoaded) {
     }
   });
 
+  function isEditableTarget(el) {
+    if (!el || !el.tagName) return false;
+    const tag = el.tagName.toLowerCase();
+    return tag === 'input' || tag === 'textarea' || tag === 'select' || Boolean(el.isContentEditable);
+  }
+
   window.addEventListener(
     'keydown',
     (e) => {
       if (!e.isTrusted || isSyntheticEvent(e)) return;
+
+      // Fallback in-page toggle keybind (Alt+Shift+A) in case Chrome/OS didn't bind the manifest command
+      if (
+        e.altKey &&
+        e.shiftKey &&
+        !e.ctrlKey &&
+        !e.metaKey &&
+        (e.code === 'KeyA' || e.key.toLowerCase() === 'a') &&
+        !e.repeat &&
+        !isEditableTarget(e.target)
+      ) {
+        e.preventDefault();
+        if (!postToSW({ type: 'TOGGLE_ENABLED', reason: 'shortcut' })) {
+          chrome.runtime.sendMessage({ type: 'TOGGLE_ENABLED', reason: 'shortcut' }).catch(() => {});
+        }
+        return;
+      }
+
       if (e.key === 'Escape' && (extensionActive || lastFrameRxMs > 0)) {
         triggerRealInputPause('Esc');
       }
     },
-    { passive: true }
+    { capture: true }
   );
 
   window.addEventListener(
@@ -797,6 +821,12 @@ if (!window.__airMouseContentLoaded) {
 
     if (message.type === 'AIR_MOUSE_DEACTIVATE') {
       handleDeactivate();
+      return;
+    }
+
+    if (message.type === 'AIR_MOUSE_TOAST' && message.message) {
+      ensureHostAttached();
+      cursor.showToast(message.message, message.kind || 'info');
     }
   }
 

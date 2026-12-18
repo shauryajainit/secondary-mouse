@@ -560,16 +560,16 @@
           <div class="sliders-list">
             <label class="slider-row">
               <div class="slider-row__head">
-                <span>Active Region</span>
-                <output id="val-activeRegionMargin">70% (15% margin)</output>
+                <span>Active Region (max 75% · 100% sense)</span>
+                <output id="val-activeRegionMargin">75% (13% margin)</output>
               </div>
               <input
                 type="range"
                 id="slider-activeRegionMargin"
-                min="0"
+                min="0.125"
                 max="0.35"
-                step="0.01"
-                value="0.15"
+                step="0.005"
+                value="0.125"
               />
             </label>
 

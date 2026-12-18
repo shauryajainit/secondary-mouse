@@ -794,8 +794,15 @@
   };
 
   // extension/shared/cursor.js
+  var MIN_ACTIVE_REGION_MARGIN = 0.125;
+  var MAX_ACTIVE_REGION_MARGIN = 0.35;
+  function clampActiveRegionMargin(margin) {
+    const val = Number.isFinite(margin) ? margin : MIN_ACTIVE_REGION_MARGIN;
+    return Math.min(MAX_ACTIVE_REGION_MARGIN, Math.max(MIN_ACTIVE_REGION_MARGIN, val));
+  }
   var DEFAULT_CURSOR_CONFIG = Object.freeze({
-    activeRegionMargin: 0.15,
+    activeRegionMargin: MIN_ACTIVE_REGION_MARGIN,
+    // 75% max active region (reducible by user); sensing always runs on 100% frame
     // Re-tuned One Euro filter: lower minCutoff for rock-solid stillness, higher beta for zero-lag fast motion
     smoothMinCutoff: 0.7,
     smoothBeta: 25,
@@ -805,6 +812,8 @@
     clickCooldownMs: 400,
     rightClickCooldownMs: 500,
     noHandHideDelayMs: 350,
+    edgeNoHandHideDelayMs: 750,
+    // Extra grace at screen edges/corners so brief bottom-edge blinks don't hide cursor
     scrollBaseSpeed: 180,
     scrollMaxSpeed: 1100,
     scrollRampDurationMs: 1500
@@ -859,17 +868,17 @@
     const delta = clamp2(velocityNormPerSec * leadSec * gain, -maxLeadNorm, maxLeadNorm);
     return clamp2(filteredValue + delta, 0, 1);
   }
-  function mapCameraPointToNorm(rawX, rawY, activeRegionMargin = 0.15) {
+  function mapCameraPointToNorm(rawX, rawY, activeRegionMargin = MIN_ACTIVE_REGION_MARGIN) {
     if (!Number.isFinite(rawX) || !Number.isFinite(rawY)) {
       return { x: 0.5, y: 0.5 };
     }
-    const margin = clamp2(Number.isFinite(activeRegionMargin) ? activeRegionMargin : 0.15, 0, 0.42);
-    const mirroredX = 1 - clamp2(rawX, 0, 1);
-    const clampedY = clamp2(rawY, 0, 1);
+    const margin = clampActiveRegionMargin(activeRegionMargin);
+    const mirroredX = 1 - clamp2(rawX, -0.15, 1.15);
+    const sensedY = clamp2(rawY, -0.15, 1.15);
     const span = Math.max(0.1, 1 - 2 * margin);
     return {
       x: clamp2((mirroredX - margin) / span, 0, 1),
-      y: clamp2((clampedY - margin) / span, 0, 1)
+      y: clamp2((sensedY - margin) / span, 0, 1)
     };
   }
   function clamp2(v, min, max) {
@@ -1810,7 +1819,10 @@
       this._renderCursor(true, false);
     }
     updateNoHand(timestampMs) {
-      const hideDelay = this.config.noHandHideDelayMs ?? DEFAULT_CURSOR_CONFIG.noHandHideDelayMs;
+      const baseHideDelay = this.config.noHandHideDelayMs ?? DEFAULT_CURSOR_CONFIG.noHandHideDelayMs;
+      const edgeHideDelay = this.config.edgeNoHandHideDelayMs ?? DEFAULT_CURSOR_CONFIG.edgeNoHandHideDelayMs;
+      const isNearEdge = this.normX <= 0.04 || this.normX >= 0.96 || this.normY <= 0.04 || this.normY >= 0.96;
+      const hideDelay = isNearEdge ? Math.max(baseHideDelay, edgeHideDelay) : baseHideDelay;
       const elapsed = this.lastHandSeenTime > 0 ? timestampMs - this.lastHandSeenTime : Infinity;
       if (elapsed >= hideDelay) {
         if (this.scrollDirection) this._stopScroll();
@@ -2846,6 +2858,10 @@
         chipLabel.textContent = chipPanel.hidden ? `Air Mouse \xB7 PAUSED ${secs}s \u25BE` : `Air Mouse \xB7 PAUSED ${secs}s \u25B4`;
       }
       pausePill.hidden = false;
+    }, isEditableTarget = function(el) {
+      if (!el || !el.tagName) return false;
+      const tag = el.tagName.toLowerCase();
+      return tag === "input" || tag === "textarea" || tag === "select" || Boolean(el.isContentEditable);
     }, updateDebugChip = function(nowMs) {
       const show = Boolean(config.showDiagnostics);
       debugChip.hidden = !show;
@@ -2973,6 +2989,11 @@
       }
       if (message.type === "AIR_MOUSE_DEACTIVATE") {
         handleDeactivate();
+        return;
+      }
+      if (message.type === "AIR_MOUSE_TOAST" && message.message) {
+        ensureHostAttached();
+        cursor.showToast(message.message, message.kind || "info");
       }
     }, connectContentPort = function() {
       if (contentPort) return;
@@ -3454,11 +3475,19 @@
       "keydown",
       (e) => {
         if (!e.isTrusted || isSyntheticEvent(e)) return;
+        if (e.altKey && e.shiftKey && !e.ctrlKey && !e.metaKey && (e.code === "KeyA" || e.key.toLowerCase() === "a") && !e.repeat && !isEditableTarget(e.target)) {
+          e.preventDefault();
+          if (!postToSW({ type: "TOGGLE_ENABLED", reason: "shortcut" })) {
+            chrome.runtime.sendMessage({ type: "TOGGLE_ENABLED", reason: "shortcut" }).catch(() => {
+            });
+          }
+          return;
+        }
         if (e.key === "Escape" && (extensionActive || lastFrameRxMs > 0)) {
           triggerRealInputPause("Esc");
         }
       },
-      { passive: true }
+      { capture: true }
     );
     window.addEventListener(
       "mousemove",

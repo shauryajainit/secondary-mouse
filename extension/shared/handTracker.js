@@ -221,9 +221,10 @@ export class HandTracker {
           },
           runningMode: 'VIDEO',
           numHands: this.numHands,
-          minHandDetectionConfidence: 0.55,
-          minHandPresenceConfidence: 0.55,
-          minTrackingConfidence: 0.55,
+          // Keep full 100% frame sensing reliable at bottom & corners even when wrist approaches border
+          minHandDetectionConfidence: 0.42,
+          minHandPresenceConfidence: 0.32,
+          minTrackingConfidence: 0.32,
         });
 
       let chosenDelegate = 'GPU';
@@ -728,14 +729,19 @@ export class HandTracker {
 
     if (this.config.showDebugOverlay === false) return;
 
-    const margin = Math.min(0.42, Math.max(0, this.config.activeRegionMargin ?? 0.15));
+    const margin = Math.min(0.35, Math.max(0.125, this.config.activeRegionMargin ?? 0.125));
     const rx = margin * w;
     const ry = margin * h;
     const rw = (1 - 2 * margin) * w;
     const rh = (1 - 2 * margin) * h;
 
     ctx.save();
-    ctx.strokeStyle = 'rgba(56, 189, 248, 0.7)';
+    // Outer 100% full-frame sensing perimeter
+    ctx.strokeStyle = 'rgba(34, 197, 94, 0.45)';
+    ctx.lineWidth = 2;
+    ctx.strokeRect(1, 1, w - 2, h - 2);
+    // Inner active cursor region (max 75%)
+    ctx.strokeStyle = 'rgba(56, 189, 248, 0.8)';
     ctx.lineWidth = 2;
     ctx.setLineDash([8, 6]);
     ctx.strokeRect(rx, ry, rw, rh);

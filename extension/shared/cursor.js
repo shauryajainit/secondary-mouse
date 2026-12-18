@@ -18,8 +18,16 @@ import {
   resolveElementAtPoint,
 } from './inputDispatcher.js';
 
+export const MIN_ACTIVE_REGION_MARGIN = 0.125; // Max active region = 75% (1 - 2 * 0.125)
+export const MAX_ACTIVE_REGION_MARGIN = 0.35; // Min active region = 30% (1 - 2 * 0.35)
+
+export function clampActiveRegionMargin(margin) {
+  const val = Number.isFinite(margin) ? margin : MIN_ACTIVE_REGION_MARGIN;
+  return Math.min(MAX_ACTIVE_REGION_MARGIN, Math.max(MIN_ACTIVE_REGION_MARGIN, val));
+}
+
 export const DEFAULT_CURSOR_CONFIG = Object.freeze({
-  activeRegionMargin: 0.15,
+  activeRegionMargin: MIN_ACTIVE_REGION_MARGIN, // 75% max active region (reducible by user); sensing always runs on 100% frame
   // Re-tuned One Euro filter: lower minCutoff for rock-solid stillness, higher beta for zero-lag fast motion
   smoothMinCutoff: 0.7,
   smoothBeta: 25.0,
@@ -29,6 +37,7 @@ export const DEFAULT_CURSOR_CONFIG = Object.freeze({
   clickCooldownMs: 400,
   rightClickCooldownMs: 500,
   noHandHideDelayMs: 350,
+  edgeNoHandHideDelayMs: 750, // Extra grace at screen edges/corners so brief bottom-edge blinks don't hide cursor
   scrollBaseSpeed: 180,
   scrollMaxSpeed: 1100,
   scrollRampDurationMs: 1500,
@@ -112,20 +121,24 @@ export function applyVelocityPrediction(
 }
 
 /**
- * Pure helper to map a raw camera landmark (0..1) into mirrored, active-region-stretched
- * normalized viewport coordinates (0..1). Reused by both VirtualCursor and offscreen tracker.
+ * Pure helper to map a raw camera landmark (sensed across 100% of the camera frame)
+ * into mirrored, active-region-stretched normalized viewport coordinates (0..1).
+ *
+ * Active region is capped at 75% (margin >= 0.125, reducible by user) so corners and
+ * the bottom edge of the screen are reached comfortably inside the camera FOV, while
+ * points anywhere in the full 100% frame remain sensed and clamp cleanly to [0, 1].
  */
-export function mapCameraPointToNorm(rawX, rawY, activeRegionMargin = 0.15) {
+export function mapCameraPointToNorm(rawX, rawY, activeRegionMargin = MIN_ACTIVE_REGION_MARGIN) {
   if (!Number.isFinite(rawX) || !Number.isFinite(rawY)) {
     return { x: 0.5, y: 0.5 };
   }
-  const margin = clamp(Number.isFinite(activeRegionMargin) ? activeRegionMargin : 0.15, 0, 0.42);
-  const mirroredX = 1 - clamp(rawX, 0, 1);
-  const clampedY = clamp(rawY, 0, 1);
+  const margin = clampActiveRegionMargin(activeRegionMargin);
+  const mirroredX = 1 - clamp(rawX, -0.15, 1.15);
+  const sensedY = clamp(rawY, -0.15, 1.15);
   const span = Math.max(0.1, 1 - 2 * margin);
   return {
     x: clamp((mirroredX - margin) / span, 0, 1),
-    y: clamp((clampedY - margin) / span, 0, 1),
+    y: clamp((sensedY - margin) / span, 0, 1),
   };
 }
 
@@ -1178,7 +1191,12 @@ export class VirtualCursor {
   }
 
   updateNoHand(timestampMs) {
-    const hideDelay = this.config.noHandHideDelayMs ?? DEFAULT_CURSOR_CONFIG.noHandHideDelayMs;
+    const baseHideDelay = this.config.noHandHideDelayMs ?? DEFAULT_CURSOR_CONFIG.noHandHideDelayMs;
+    const edgeHideDelay =
+      this.config.edgeNoHandHideDelayMs ?? DEFAULT_CURSOR_CONFIG.edgeNoHandHideDelayMs;
+    const isNearEdge =
+      this.normX <= 0.04 || this.normX >= 0.96 || this.normY <= 0.04 || this.normY >= 0.96;
+    const hideDelay = isNearEdge ? Math.max(baseHideDelay, edgeHideDelay) : baseHideDelay;
     const elapsed = this.lastHandSeenTime > 0 ? timestampMs - this.lastHandSeenTime : Infinity;
 
     if (elapsed >= hideDelay) {
